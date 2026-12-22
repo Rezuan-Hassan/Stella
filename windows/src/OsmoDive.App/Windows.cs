@@ -141,7 +141,7 @@ internal sealed class Overlay : Window
         WindowStyle = WindowStyle.None; AllowsTransparency = true; Background = Brushes.Transparent; Topmost = true;
         ShowInTaskbar = false; ShowActivated = false; ResizeMode = ResizeMode.NoResize; SizeToContent = SizeToContent.Manual;
         Width = 10; Height = 10; Left = -32000; Top = -32000;
-        Title = "OsmoDive";
+        Title = "Stella";
         if (Look.Styles() is { } s) Resources.MergedDictionaries.Add(s);
         Button Make(string label, bool yes)
         {
@@ -241,6 +241,76 @@ internal sealed class Overlay : Window
         }
         Place(area);
         if (!IsVisible) Show();
+    }
+}
+
+/// <summary>
+/// Compact, non-intrusive confirmation popup shown before destructive or irreversible steps.
+/// Supports Enter (confirm), Esc (cancel), or clicking the buttons.
+/// </summary>
+internal sealed class ConfirmPopup : Window
+{
+    private readonly TextBlock message = new() { Foreground = Look.Ink, FontSize = 14, TextWrapping = TextWrapping.Wrap, MaxWidth = 360, Margin = new Thickness(0, 0, 0, 12), FontFamily = Look.Font };
+    public event Action<bool>? Answered;
+
+    public ConfirmPopup()
+    {
+        WindowStyle = WindowStyle.None;
+        AllowsTransparency = true;
+        Background = Brushes.Transparent;
+        Topmost = true;
+        ShowInTaskbar = false;
+        ResizeMode = ResizeMode.NoResize;
+        SizeToContent = SizeToContent.WidthAndHeight;
+        Title = "Stella — Confirm";
+        if (Look.Styles() is { } s) Resources.MergedDictionaries.Add(s);
+
+        var title = new TextBlock { Text = "Confirm action", Foreground = Look.Warn, FontWeight = FontWeights.SemiBold, FontSize = 13, Margin = new Thickness(0, 0, 0, 4), FontFamily = Look.Font };
+        var confirmBtn = new Button { Content = "Confirm (Enter)", Padding = new Thickness(12, 5, 12, 5), BorderBrush = Look.Accent };
+        var cancelBtn = new Button { Content = "Cancel (Esc)", Padding = new Thickness(12, 5, 12, 5), Margin = new Thickness(8, 0, 0, 0) };
+        confirmBtn.Click += (_, _) => Answered?.Invoke(true);
+        cancelBtn.Click += (_, _) => Answered?.Invoke(false);
+
+        var buttons = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right };
+        buttons.Children.Add(confirmBtn);
+        buttons.Children.Add(cancelBtn);
+
+        var body = new StackPanel();
+        body.Children.Add(title);
+        body.Children.Add(message);
+        body.Children.Add(buttons);
+
+        Content = new Border
+        {
+            Background = Look.Panel,
+            BorderBrush = Look.Warn,
+            BorderThickness = new Thickness(1),
+            CornerRadius = new CornerRadius(12),
+            Padding = new Thickness(16, 12, 16, 12),
+            Child = body,
+        };
+
+        KeyDown += (_, e) =>
+        {
+            if (e.Key == Key.Enter) { e.Handled = true; Answered?.Invoke(true); }
+            else if (e.Key == Key.Escape) { e.Handled = true; Answered?.Invoke(false); }
+        };
+    }
+
+    public void ShowQuestion(string? question)
+    {
+        if (string.IsNullOrEmpty(question))
+        {
+            if (IsVisible) Hide();
+            return;
+        }
+        message.Text = question;
+        var wa = SystemParameters.WorkArea;
+        Left = wa.Right - 420;
+        Top = wa.Bottom - 150;
+        if (!IsVisible) Show();
+        Activate();
+        Focus();
     }
 }
 
@@ -410,14 +480,21 @@ internal sealed class SpeechSetupPanel : StackPanel
 }
 
 /// <summary>
-/// Settings, and on first launch the welcome window: Claude Code, the microphone, the talk key, the typed-box hotkey,
-/// speech. Dark, in the pill's colours.
+/// Settings, and on first launch the welcome window: Gemini API key, speech, microphone, talk key, and typed-box hotkey.
+/// Dark, in the pill's colours.
 /// </summary>
 internal sealed class SettingsWindow : Window
 {
     private readonly Main main;
     private readonly bool welcome;
-    private readonly TextBlock claude = new() { TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 2, 0, 0) };
+    private readonly TextBlock apiState = new() { TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 6, 0, 0) };
+    private readonly PasswordBox apiBox = new() { Margin = new Thickness(0, 8, 0, 0), Padding = new Thickness(8, 6, 8, 6), Background = new SolidColorBrush(Color.FromRgb(0x2A, 0x2A, 0x2E)), Foreground = Look.Ink, BorderBrush = Look.Line };
+    private readonly Button useGeminiBtn = new() { Content = "Use Gemini", Padding = new Thickness(12, 5, 12, 5) };
+    private readonly Button useOllamaBtn = new() { Content = "Use Ollama", Padding = new Thickness(12, 5, 12, 5), Margin = new Thickness(8, 0, 0, 0) };
+    private readonly Button saveKeyBtn = new() { Content = "Save key to .env", BorderBrush = Look.Accent };
+    private readonly Button testKeyBtn = new() { Content = "Test", Margin = new Thickness(8, 0, 0, 0) };
+    private readonly TextBlock apiNote = Note("");
+    private readonly TextBlock aiStudioLink = new() { Margin = new Thickness(0, 8, 0, 0) };
     private readonly TextBlock mic = new() { TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 2, 0, 0) };
     private readonly ComboBox micPick = new() { Margin = new Thickness(0, 8, 0, 0), HorizontalAlignment = HorizontalAlignment.Left, MinWidth = 280 };
     private bool fillingMics;
@@ -430,7 +507,7 @@ internal sealed class SettingsWindow : Window
         this.main = main; this.welcome = welcome;
         var settings = main.Settings;
         Look.Dark(this);
-        Title = welcome ? "Welcome to OsmoDive" : "OsmoDive settings";
+        Title = welcome ? "Welcome to Stella" : "Stella settings";
         Width = 520; SizeToContent = SizeToContent.Height; ResizeMode = ResizeMode.CanMinimize;
         MaxHeight = SystemParameters.WorkArea.Height * 0.92;
         WindowStartupLocation = WindowStartupLocation.CenterScreen;
@@ -439,22 +516,46 @@ internal sealed class SettingsWindow : Window
 
         if (welcome)
         {
-            s.Children.Add(new TextBlock { Text = "Welcome to OsmoDive", FontSize = 22, FontWeight = FontWeights.SemiBold, Margin = new Thickness(0, 0, 0, 6) });
-            s.Children.Add(Note("Hold a key, say what you want done on this PC, let go. Check these once, then you are set."));
-            s.Children.Add(Usage.Notice(welcome));
+            s.Children.Add(new TextBlock { Text = "Welcome to Stella", FontSize = 22, FontWeight = FontWeights.SemiBold, Margin = new Thickness(0, 0, 0, 6) });
+            s.Children.Add(Note(main.Engine.Config.IsOllama
+                ? $"Hold a key (or turn on Hands-Free mode), say what you want done on this PC, and Stella handles it locally with Ollama ({main.Engine.Config.OllamaModel})."
+                : "Hold a key (or turn on Hands-Free mode), say what you want done on this PC, and Stella handles it with Gemini."));
         }
 
-        var claudeCard = Card("Claude Code");
-        claudeCard.Children.Add(claude);
-        var link = new TextBlock { Margin = new Thickness(0, 6, 0, 0) };
-        var h = new System.Windows.Documents.Hyperlink(new System.Windows.Documents.Run("How to install Claude Code for Windows")) { Foreground = Look.Accent };
-        h.Click += (_, _) => Apps.Shell("https://code.claude.com/docs/en/setup");
-        link.Inlines.Add(h);
-        claudeCard.Children.Add(link);
-        var check = new Button { Content = "Check again", HorizontalAlignment = HorizontalAlignment.Left, Margin = new Thickness(0, 8, 0, 0) };
-        check.Click += (_, _) => _ = main.Engine.CheckClaude();
-        claudeCard.Children.Add(check);
-        s.Children.Add(claudeCard.Parent as UIElement);
+        var apiCard = Card("AI Provider");
+        var switchRow = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 2, 0, 4) };
+        useGeminiBtn.Click += (_, _) => main.SwitchProvider("gemini");
+        useOllamaBtn.Click += (_, _) => main.SwitchProvider("ollama");
+        switchRow.Children.Add(useGeminiBtn);
+        switchRow.Children.Add(useOllamaBtn);
+        apiCard.Children.Add(switchRow);
+        apiCard.Children.Add(apiState);
+        apiCard.Children.Add(apiBox);
+        var apiButtons = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 8, 0, 0) };
+        saveKeyBtn.Click += (_, _) =>
+        {
+            var raw = apiBox.Password.Trim();
+            if (!StellaConfig.IsValidKey(raw))
+            {
+                apiState.Text = "Please paste a valid Gemini API key first.";
+                apiState.Foreground = Look.Warn;
+                return;
+            }
+            var savedAt = main.Engine.SaveApiKey(raw);
+            apiBox.Clear();
+            apiState.Text = $"Saved to {System.IO.Path.GetFileName(savedAt)}. Gemini ready ({main.Engine.Config.Model}).";
+            apiState.Foreground = Look.Good;
+        };
+        testKeyBtn.Click += (_, _) => _ = main.Engine.TestApiKeyAsync();
+        apiButtons.Children.Add(saveKeyBtn);
+        apiButtons.Children.Add(testKeyBtn);
+        apiCard.Children.Add(apiButtons);
+        var h = new System.Windows.Documents.Hyperlink(new System.Windows.Documents.Run("Get a free Gemini API key (Google AI Studio)")) { Foreground = Look.Accent };
+        h.Click += (_, _) => Apps.Shell("https://aistudio.google.com/apikey");
+        aiStudioLink.Inlines.Add(h);
+        apiCard.Children.Add(aiStudioLink);
+        apiCard.Children.Add(apiNote);
+        s.Children.Add(apiCard.Parent as UIElement);
 
         var speechCard = Card("Speech");
         speechCard.Children.Add(speech);
@@ -498,6 +599,30 @@ internal sealed class SettingsWindow : Window
         talkCard.Children.Add(Note("Hold it and speak, let go to send. Caps Lock, the Copilot key and F13 to F24 stop doing their usual job while chosen."));
         s.Children.Add(talkCard.Parent as UIElement);
 
+        var handsFreeCard = Card("Hands-Free Mode");
+        handsFreeCard.Children.Add(Chips("handsfree", new[] { "Off", "On" }, settings.HandsFree ? 1 : 0, i =>
+        {
+            main.SetHandsFree(i == 1);
+        }));
+        handsFreeCard.Children.Add(new TextBlock { Text = "Wake word", Foreground = Look.Soft, Margin = new Thickness(0, 10, 0, 4) });
+        handsFreeCard.Children.Add(Chips("wakeword", new[] { "stella", "hey stella" }, settings.WakeWord == "hey stella" ? 1 : 0, i =>
+        {
+            settings.WakeWord = i == 1 ? "hey stella" : "stella";
+            main.Save();
+        }));
+        var sensLabel = new TextBlock { Text = $"Mic sensitivity threshold ({settings.VadThreshold:0.000})", Foreground = Look.Soft, Margin = new Thickness(0, 10, 0, 2) };
+        var sensSlider = new Slider { Minimum = 0.005, Maximum = 0.10, Value = settings.VadThreshold, TickFrequency = 0.005, SmallChange = 0.005, LargeChange = 0.01 };
+        sensSlider.ValueChanged += (_, e) =>
+        {
+            settings.VadThreshold = Math.Round(e.NewValue, 3);
+            sensLabel.Text = $"Mic sensitivity threshold ({settings.VadThreshold:0.000})";
+            main.UpdateHandsFreeConfig();
+        };
+        handsFreeCard.Children.Add(sensLabel);
+        handsFreeCard.Children.Add(sensSlider);
+        handsFreeCard.Children.Add(Note("All wake-word listening runs locally on this PC. Audio is only sent as text to Gemini after you say the wake word."));
+        s.Children.Add(handsFreeCard.Parent as UIElement);
+
         var typeCard = Card("Typed box");
         var combos = Desktop.TypeCombos.ToList();
         typeCard.Children.Add(Chips("typed", combos.Select(c => c.Name).ToArray(), combos.FindIndex(c => c.Id == settings.TypeHotkey), i =>
@@ -514,10 +639,13 @@ internal sealed class SettingsWindow : Window
             modeCard.Children.Add(Chips("mode", new[] { "Ask before risky steps", "Never ask" }, settings.Asks ? 0 : 1, i => { settings.Asks = i == 0; main.Save(); }));
             modeCard.Children.Add(Note("Password fields and dangerous commands are refused in both modes."));
             s.Children.Add(modeCard.Parent as UIElement);
+
+            var visionCard = Card("Look at pictures");
+            visionCard.Children.Add(Chips("vision", new[] { "On", "Off" }, settings.LookAtPictures ? 0 : 1, i => { settings.LookAtPictures = i == 0; main.Save(); }));
+            visionCard.Children.Add(Note("Lets Stella attach a small JPEG screenshot (max 1280 px) when controls can't be read or you ask what's on screen. Password managers are never captured."));
+            s.Children.Add(visionCard.Parent as UIElement);
         }
 
-        if (!welcome) s.Children.Add(UpdateCard.Build(main.Updater));
-        s.Children.Add(Usage.Card(main));
         s.Children.Add(hooks);
 
         var bottom = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right, Margin = new Thickness(0, 16, 0, 0) };
@@ -537,8 +665,12 @@ internal sealed class SettingsWindow : Window
 
         Content = new ScrollViewer { Content = s, VerticalScrollBarVisibility = ScrollBarVisibility.Auto, HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled };
         // The microphone list changes rarely: read it when the window opens or comes back, not on every pill update.
+        Loaded += (_, _) => DebugLog.Write($"SettingsWindow Loaded (welcome={welcome}, title='{Title}', visible={IsVisible})");
+        IsVisibleChanged += (_, e) => DebugLog.Write($"SettingsWindow IsVisibleChanged: {e.NewValue} (welcome={welcome})");
+        Deactivated += (_, _) => DebugLog.Write($"SettingsWindow Deactivated (welcome={welcome}, visible={IsVisible})");
+        Closing += (_, _) => DebugLog.Write($"SettingsWindow Closing (welcome={welcome})");
         Activated += (_, _) => RefreshMic();
-        Closed += (_, _) => speech.Detach();
+        Closed += (_, _) => { DebugLog.Write($"SettingsWindow Closed (welcome={welcome})"); speech.Detach(); };
         RefreshMic();
         Refresh();
     }
@@ -589,7 +721,7 @@ internal sealed class SettingsWindow : Window
         for (int i = 0; i < items.Length; i++)
         {
             var n = i;
-            var r = new RadioButton { Content = items[i], GroupName = "osmodive-" + group, IsChecked = i == selected };
+            var r = new RadioButton { Content = items[i], GroupName = "stella-" + group, IsChecked = i == selected };
             if (Look.Chip is { } style) r.Style = style; else r.Margin = new Thickness(0, 0, 12, 6);
             if (Look.Chip is null) r.Foreground = Look.Ink;
             r.Checked += (_, _) => changed(n);
@@ -601,8 +733,21 @@ internal sealed class SettingsWindow : Window
     public void Refresh()
     {
         var e = main.Engine;
-        claude.Text = e.Claude;
-        claude.Foreground = e.ClaudeReady ? Look.Good : e.Claude.StartsWith("Checking", StringComparison.Ordinal) ? Look.Soft : Look.Warn;
+        var isOllama = e.Config.IsOllama;
+        useGeminiBtn.BorderBrush = isOllama ? Look.Line : Look.Accent;
+        useOllamaBtn.BorderBrush = isOllama ? Look.Accent : Look.Line;
+        useGeminiBtn.IsEnabled = true;
+        useOllamaBtn.IsEnabled = true;
+        apiBox.Visibility = isOllama ? Visibility.Collapsed : Visibility.Visible;
+        saveKeyBtn.Visibility = isOllama ? Visibility.Collapsed : Visibility.Visible;
+        aiStudioLink.Visibility = isOllama ? Visibility.Collapsed : Visibility.Visible;
+        testKeyBtn.Content = isOllama ? "Test Ollama" : "Test key";
+        testKeyBtn.Margin = new Thickness(isOllama ? 0 : 8, 0, 0, 0);
+        apiNote.Text = isOllama
+            ? $"Using {e.Config.OllamaBaseUrl} with model '{e.Config.OllamaModel}'. Everything stays on this PC."
+            : "Your key stays in a local .env file on this PC and is never committed to git.";
+        apiState.Text = e.ApiStatus;
+        apiState.Foreground = e.ApiReady ? Look.Good : e.ApiStatus.StartsWith("Testing", StringComparison.Ordinal) || e.ApiStatus.StartsWith("Checking", StringComparison.Ordinal) ? Look.Soft : Look.Warn;
         typed.Text = main.TypeComboText;
         hooks.Text = main.HooksProblem ?? "";
         hooks.Visibility = main.HooksProblem is null ? Visibility.Collapsed : Visibility.Visible;
@@ -620,55 +765,87 @@ internal sealed class SettingsWindow : Window
     }
 }
 
+internal enum TrayState { Idle, Listening, Thinking, Acting, Paused }
+
 /// <summary>The icon in the notification area.</summary>
 internal sealed class Tray : IDisposable
 {
     private readonly Forms.NotifyIcon icon;
-    private readonly Drawing.Icon image;
-    private readonly Forms.ToolStripMenuItem hint, typeItem, problem;
-    private readonly Forms.ToolStripMenuItem update = new("") { Visible = false };
-    private readonly Forms.ToolStripSeparator updateGap = new() { Visible = false };
-    private Action? onUpdate;
+    private readonly Drawing.Icon baseImage;
+    private Drawing.Icon? stateImage;
+    private readonly Forms.ToolStripMenuItem hint, typeItem, problem, handsFreeItem, pauseItem, useGeminiItem, useOllamaItem;
+    private TrayState currentState = TrayState.Idle;
 
-    public Tray(Action type, Action settings, Action logs, Action quit)
+    public Tray(Action type, Action settings, Action logs, Action toggleHandsFree, Action togglePause, Action<string> switchProvider, Action quit)
     {
         var menu = new Forms.ContextMenuStrip();
         hint = new Forms.ToolStripMenuItem("") { Enabled = false };
         problem = new Forms.ToolStripMenuItem("") { Enabled = false, Visible = false };
-        update.Click += (_, _) => onUpdate?.Invoke();
-        menu.Items.Add(update);
-        menu.Items.Add(updateGap);
         menu.Items.Add(hint);
         menu.Items.Add(new Forms.ToolStripMenuItem("Any click or key press stops it") { Enabled = false });
         menu.Items.Add(problem);
+        menu.Items.Add(new Forms.ToolStripSeparator());
+        useGeminiItem = new Forms.ToolStripMenuItem("Use Gemini", null, (_, _) => switchProvider("gemini"));
+        useOllamaItem = new Forms.ToolStripMenuItem("Use Ollama", null, (_, _) => switchProvider("ollama"));
+        menu.Items.Add(useGeminiItem);
+        menu.Items.Add(useOllamaItem);
+        menu.Items.Add(new Forms.ToolStripSeparator());
+        handsFreeItem = new Forms.ToolStripMenuItem("Hands-Free Mode", null, (_, _) => toggleHandsFree()) { CheckOnClick = false };
+        pauseItem = new Forms.ToolStripMenuItem("Pause Hands-Free", null, (_, _) => togglePause()) { Visible = false };
+        menu.Items.Add(handsFreeItem);
+        menu.Items.Add(pauseItem);
         menu.Items.Add(new Forms.ToolStripSeparator());
         typeItem = new Forms.ToolStripMenuItem("Type a request", null, (_, _) => type());
         menu.Items.Add(typeItem);
         menu.Items.Add("Open settings", null, (_, _) => settings());
         menu.Items.Add("Open logs", null, (_, _) => logs());
         menu.Items.Add(new Forms.ToolStripSeparator());
-        menu.Items.Add("Quit OsmoDive", null, (_, _) => quit());
-        image = Load();
-        icon = new Forms.NotifyIcon { Text = "OsmoDive", Icon = image, ContextMenuStrip = menu, Visible = true };
+        menu.Items.Add("Quit Stella", null, (_, _) => quit());
+        baseImage = Load();
+        icon = new Forms.NotifyIcon { Text = "Stella — Idle", Icon = baseImage, ContextMenuStrip = menu, Visible = true };
         icon.MouseClick += (_, e) => { if (e.Button == Forms.MouseButtons.Left) settings(); };
     }
 
-    /// <summary>Updates the menu with the real keys, and a line when something does not work.</summary>
-    public void SetText(string talkName, string? typeCombo, string? trouble)
+    /// <summary>Updates the menu with real keys, hands-free status, and current state tooltip/icon badge.</summary>
+    public void SetText(string talkName, string? typeCombo, string? trouble, TrayState state = TrayState.Idle, bool handsFree = false, bool paused = false, bool isOllama = false)
     {
-        hint.Text = $"Hold {talkName} and speak";
+        useGeminiItem.Checked = !isOllama;
+        useOllamaItem.Checked = isOllama;
+        useGeminiItem.Enabled = true;
+        useOllamaItem.Enabled = true;
+        hint.Text = handsFree
+            ? (paused ? $"Hands-Free paused (or hold {talkName})" : $"Listening for wake word (or hold {talkName})")
+            : $"Hold {talkName} and speak";
         typeItem.Text = typeCombo is null ? "Type a request" : $"Type a request ({typeCombo})";
+        handsFreeItem.Checked = handsFree;
+        pauseItem.Visible = handsFree;
+        pauseItem.Text = paused ? "Resume Hands-Free" : "Pause Hands-Free";
         problem.Text = trouble is null ? "" : Clip(trouble, 90);
         problem.Visible = trouble is not null;
-        icon.Text = trouble is null ? "OsmoDive" : "OsmoDive: something needs a look";
+
+        var label = state switch
+        {
+            TrayState.Listening => "Listening",
+            TrayState.Thinking => "Thinking",
+            TrayState.Acting => "Acting",
+            TrayState.Paused => "Paused",
+            _ => "Idle",
+        };
+        icon.Text = Clip(trouble is null ? $"Stella — {label}" : $"Stella — {label} (needs attention)", 63);
+        if (state != currentState)
+        {
+            currentState = state;
+            var old = stateImage;
+            stateImage = Draw(state);
+            icon.Icon = stateImage;
+            old?.Dispose();
+        }
     }
 
-    /// <summary>"Update available: vX" at the top of the menu, or nothing.</summary>
-    public void ShowUpdate(string? text, Action click)
+    public void Notify(string title, string message)
     {
-        onUpdate = click;
-        update.Text = text ?? "";
-        update.Visible = updateGap.Visible = text is not null;
+        try { icon.ShowBalloonTip(5000, title, Clip(message, 200), Forms.ToolTipIcon.Info); }
+        catch (Exception e) { Log("tray notify", e); }
     }
 
     private static string Clip(string s, int n) => s.Length <= n ? s : s[..(n - 3)] + "...";
@@ -682,19 +859,17 @@ internal sealed class Tray : IDisposable
             if (stream is not null) return new Drawing.Icon(stream, Forms.SystemInformation.SmallIconSize);
         }
         catch (Exception e) { Log("tray icon", e); }
-        return Draw();
+        return Draw(TrayState.Idle);
     }
 
-    /// <summary>The app mark (five grey bars and a white dot on a black tile, as in OsmoDive.ico), at 32 pixels.
-    /// The handle from GetHicon is copied into a managed icon and then freed.</summary>
-    private static Drawing.Icon Draw()
+    /// <summary>The app mark with a small colored status dot for Idle/Listening/Thinking/Acting/Paused.</summary>
+    private static Drawing.Icon Draw(TrayState state)
     {
         using var bmp = new Drawing.Bitmap(32, 32);
         using (var g = Drawing.Graphics.FromImage(bmp))
         {
             g.SmoothingMode = Drawing.Drawing2D.SmoothingMode.AntiAlias;
             g.Clear(Drawing.Color.Transparent);
-            // The icon's own numbers, in its 1024-pixel square: tile from 100 to 924.
             float S(float v) => (v - 100) * 32f / 824f;
             using (var tile = new Drawing.Drawing2D.GraphicsPath())
             {
@@ -705,7 +880,7 @@ internal sealed class Tray : IDisposable
                 using var black = new Drawing.SolidBrush(Drawing.Color.FromArgb(12, 12, 12));
                 g.FillPath(black, tile);
             }
-            using var grey = new Drawing.SolidBrush(Drawing.Color.FromArgb(107, 107, 107));
+            using var grey = new Drawing.SolidBrush(Drawing.Color.FromArgb(120, 120, 128));
             foreach (var (x, top, bottom) in new (float, float, float)[] { (216, 447, 576), (345, 370, 653), (473, 228, 512), (603, 370, 653), (731, 447, 576) })
             {
                 float w = 77 * 32f / 824f;
@@ -713,7 +888,15 @@ internal sealed class Tray : IDisposable
                 bar.AddArc(S(x), S(top), w, w, 180, 180); bar.AddArc(S(x), S(bottom) - w, w, w, 0, 180); bar.CloseFigure();
                 g.FillPath(grey, bar);
             }
-            using var dot = new Drawing.SolidBrush(Drawing.Color.FromArgb(248, 248, 246));
+            var dotColor = state switch
+            {
+                TrayState.Listening => Drawing.Color.FromArgb(0x6F, 0xCF, 0x97), // green
+                TrayState.Thinking => Drawing.Color.FromArgb(0xF2, 0xC9, 0x4C),  // amber
+                TrayState.Acting => Drawing.Color.FromArgb(0xE8, 0x8A, 0x3C),    // orange
+                TrayState.Paused => Drawing.Color.FromArgb(0xEB, 0x57, 0x57),    // muted red
+                _ => Drawing.Color.FromArgb(0xF8, 0xF8, 0xF6),                   // white
+            };
+            using var dot = new Drawing.SolidBrush(dotColor);
             g.FillEllipse(dot, S(428), S(621), 168 * 32f / 824f, 168 * 32f / 824f);
         }
         var handle = bmp.GetHicon();
@@ -731,7 +914,8 @@ internal sealed class Tray : IDisposable
         {
             icon.Visible = false;
             icon.Dispose();
-            image.Dispose();
+            stateImage?.Dispose();
+            baseImage.Dispose();
         }
         catch (Exception e) { Log("tray", e); }
     }

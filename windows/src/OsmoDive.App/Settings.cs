@@ -5,12 +5,12 @@ using OsmoDive.Core;
 
 namespace OsmoDive.App;
 
-/// <summary>The owner's choices, in %AppData%\OsmoDive\settings.json. No keys, no text the owner said.</summary>
+/// <summary>User preferences in %AppData%\Stella\settings.json. Never stores API keys or spoken words.</summary>
 internal sealed class Settings
 {
     /// <summary>True: risky steps ask first. False: nothing asks. Password fields and dangerous shell text stay refused in both.</summary>
     [JsonPropertyName("asks")] public bool Asks { get; set; } = true;
-    /// <summary>The talk key: an id from <see cref="Desktop.TalkKeys"/>. Right Alt is AltGr on many layouts, so right Ctrl is the default.</summary>
+    /// <summary>The talk key: an id from <see cref="Desktop.TalkKeys"/>. Right Ctrl is the default.</summary>
     [JsonPropertyName("hotkey")] public string Hotkey { get; set; } = Desktop.DefaultTalkKey;
     /// <summary>The typed-box hotkey: an id from <see cref="Desktop.TypeCombos"/>.</summary>
     [JsonPropertyName("typeHotkey")] public string TypeHotkey { get; set; } = Desktop.TypeCombos[0].Id;
@@ -22,16 +22,20 @@ internal sealed class Settings
     [JsonPropertyName("engine")] public string Engine { get; set; } = "parakeet";
     /// <summary>The microphone's device id, or null for the Windows default.</summary>
     [JsonPropertyName("micDevice")] public string? MicDevice { get; set; }
-    /// <summary>Only the Claude plan works on Windows for now. Local models and API keys come later.</summary>
-    [JsonPropertyName("model")] public ModelChoice Model { get; set; } = new(ModelKind.Claude);
-    /// <summary>Ask GitHub once a day for a newer OsmoDive. On by default.</summary>
-    [JsonPropertyName("checkUpdates")] public bool CheckUpdates { get; set; } = true;
-    /// <summary>Share anonymous usage data (on by default). See <see cref="Usage"/> and the README's privacy section.</summary>
-    [JsonPropertyName("analytics")] public bool Analytics { get; set; } = true;
+    /// <summary>Hands-free wake-word mode toggle.</summary>
+    [JsonPropertyName("handsFree")] public bool HandsFree { get; set; }
+    /// <summary>Wake word phrase: "stella" (default) or "hey stella" (noisier rooms).</summary>
+    [JsonPropertyName("wakeWord")] public string WakeWord { get; set; } = StellaConfig.DefaultWakeWord;
+    /// <summary>RMS threshold for hands-free voice activity detection (0.005–0.12).</summary>
+    [JsonPropertyName("vadThreshold")] public double VadThreshold { get; set; } = 0.025;
+    /// <summary>Allow Stella to attach downscaled screenshots when needed for vision.</summary>
+    [JsonPropertyName("lookAtPictures")] public bool LookAtPictures { get; set; } = true;
+    /// <summary>Gemini is the only AI provider in Stella.</summary>
+    [JsonPropertyName("model")] public ModelChoice Model { get; set; } = new(ModelKind.Gemini);
 
-    public static string Folder => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "OsmoDive");
-    public static string LocalFolder => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "OsmoDive");
-    private static string File => Path.Combine(Folder, "settings.json");
+    public static string Folder => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "Stella");
+    public static string LocalFolder => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Stella");
+    private static string FilePath => Path.Combine(Folder, "settings.json");
     private static readonly JsonSerializerOptions Options = new() { WriteIndented = true };
 
     public string HotkeyName => Desktop.Talk(Hotkey).Name;
@@ -40,14 +44,15 @@ internal sealed class Settings
     {
         try
         {
-            if (System.IO.File.Exists(File) && JsonSerializer.Deserialize<Settings>(System.IO.File.ReadAllText(File), Options) is { } s)
+            if (File.Exists(FilePath) && JsonSerializer.Deserialize<Settings>(File.ReadAllText(FilePath), Options) is { } s)
             {
                 if (!Desktop.TalkKeys.Any(k => k.Id == s.Hotkey)) s.Hotkey = Desktop.DefaultTalkKey;
                 if (!Desktop.TypeCombos.Any(c => c.Id == s.TypeHotkey)) s.TypeHotkey = Desktop.TypeCombos[0].Id;
                 if (s.Engine is not ("parakeet" or "whisper")) s.Engine = "parakeet";
                 if (s.Speech is not ("base.en" or "small.en")) s.Speech = "base.en";
-                // Later: local models and API keys. Until then a saved choice of another AI falls back to the Claude plan.
-                if (s.Model.Kind != ModelKind.Claude) s.Model = new ModelChoice(ModelKind.Claude);
+                s.WakeWord = StellaConfig.NormalizeWakeWord(s.WakeWord);
+                s.VadThreshold = Math.Clamp(s.VadThreshold, 0.005, 0.12);
+                s.Model = new ModelChoice(ModelKind.Gemini);
                 return s;
             }
         }
@@ -60,11 +65,10 @@ internal sealed class Settings
         try
         {
             Directory.CreateDirectory(Folder);
-            var temp = File + ".tmp";
-            System.IO.File.WriteAllText(temp, JsonSerializer.Serialize(this, Options));
-            System.IO.File.Move(temp, File, true);
+            var temp = FilePath + ".tmp";
+            File.WriteAllText(temp, JsonSerializer.Serialize(this, Options));
+            File.Move(temp, FilePath, true);
         }
         catch (Exception e) { Native.Log("save settings", e); }
-        Usage.Saved(this);
     }
 }

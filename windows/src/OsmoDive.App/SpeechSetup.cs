@@ -28,14 +28,14 @@ internal sealed record SpeechStatus(
 }
 
 /// <summary>
-/// Downloads and installs the speech models into %LOCALAPPDATA%\OsmoDive\models. Downloads resume (HTTP Range on a
+/// Downloads and installs the speech models into %LOCALAPPDATA%\Stella\models. Downloads resume (HTTP Range on a
 /// .part file), are checked against the published size and SHA-256, and Parakeet's .tar.bz2 is unpacked there.
 /// Only an explicit <see cref="StartInstall"/> (the settings window) downloads anything; the talk key never does.
 /// </summary>
 internal static class SpeechSetup
 {
     public const string RuntimeText =
-        "Speech could not start because a Windows library is missing. Install the Microsoft Visual C++ Redistributable from https://aka.ms/vs/17/release/vc_redist.{0}.exe, then restart OsmoDive.";
+        "Speech could not start because a Windows library is missing. Install the Microsoft Visual C++ Redistributable from https://aka.ms/vs/17/release/vc_redist.{0}.exe, then restart Stella.";
 
     /// <summary>Raised on a worker thread whenever status changes. UI code must move to its own thread.</summary>
     public static event Action? Changed;
@@ -141,7 +141,7 @@ internal static class SpeechSetup
         {
             Timeout = Timeout.InfiniteTimeSpan,
         };
-        h.DefaultRequestHeaders.UserAgent.ParseAdd("OsmoDive");
+        h.DefaultRequestHeaders.UserAgent.ParseAdd("Stella");
         return h;
     }
 

@@ -143,7 +143,7 @@ internal sealed class Speech : IDisposable
     {
         for (int tries = 0; tries < 2; tries++)
         {
-            var engine = SpeechSetup.Status.Active ?? throw new DiveError("Speech is not set up yet. Open OsmoDive and set up Parakeet speech.");
+            var engine = SpeechSetup.Status.Active ?? throw new DiveError("Speech is not set up yet. Open Stella settings to set up Parakeet speech.");
             var key = Key(engine);
             if (recognizer is not null && loadedKey == key) return recognizer;
             recognizer?.Dispose();
@@ -165,10 +165,10 @@ internal sealed class Speech : IDisposable
             catch (Exception e) when (e is not OperationCanceledException)
             {
                 Native.Log("speech load", e);
-                SpeechSetup.MarkBroken(engine, "The speech model could not load. Download it again in OsmoDive settings.");
+                SpeechSetup.MarkBroken(engine, "The speech model could not load. Download it again in Stella settings.");
             }
         }
-        throw new DiveError("The speech model could not load. Download it again in OsmoDive settings.");
+        throw new DiveError("The speech model could not load. Download it again in Stella settings.");
     }
 
     /// <summary>Whisper marks silence and noise in brackets, such as [BLANK_AUDIO] or (wind blowing). Those are not words.</summary>

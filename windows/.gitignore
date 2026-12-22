@@ -2,3 +2,14 @@ bin/
 obj/
 .vs/
 *.user
+.env
+.env*
+!.env.example
+*.log
+stella-debug.log
+stella-crash.log
+*.onnx
+*.bin
+*.tar.bz2
+models/
+out/

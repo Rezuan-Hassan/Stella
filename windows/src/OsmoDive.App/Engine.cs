@@ -46,13 +46,15 @@ internal sealed class Engine
         public Front? Home;
         public string? Start;
         public List<string> Trail = new();
+        public List<(Place Place, nint Hwnd)> WindowList = new();
+        public Glimpse? LastPicture;
+        public int PicturesTaken;
         public bool Ended;
         public void Acted() { Mark.Steps++; Mark.First ??= Clock.Elapsed.TotalMilliseconds; }
     }
 
-    public const string AdminText = "That app runs as administrator, so Windows blocks OsmoDive from controlling it.";
-    public const string InstallText = "Claude Code for Windows is not installed. Open PowerShell and run: irm https://claude.ai/install.ps1 | iex. Then run claude and sign in.";
-    public const string SignInText = "Open PowerShell, run claude and sign in, then try again.";
+    public const string AdminText = "That app runs as administrator, so Windows blocks Stella from controlling it.";
+    public const string MissingKeyText = "Add your free Gemini API key to get started (or set AI_PROVIDER=ollama in .env).";
 
     public event Action? Changed;
     public string Status { get; private set; } = "";
@@ -61,9 +63,13 @@ internal sealed class Engine
     public bool Visible { get; private set; }
     public Phase Phase { get; private set; }
     public bool Running => job is not null;
-    /// <summary>What the settings window says about the Claude plan.</summary>
-    public string Claude { get; private set; } = "Checking Claude Code for Windows";
-    public bool ClaudeReady { get; private set; }
+    /// <summary>What the settings window says about the Gemini API key.</summary>
+    public string ApiStatus { get; private set; } = "Checking Gemini API key";
+    public bool ApiReady { get; private set; }
+    /// <summary>Current Stella configuration from .env / environment variables.</summary>
+    public StellaConfig Config { get; private set; } = StellaConfig.Load();
+    /// <summary>Raised when a Gemini quota limit is hit so the tray can notify the user.</summary>
+    public event Action<string>? Notify;
     /// <summary>The owner stopped everything. Speech listens for this to drop the microphone.</summary>
     public event Action? Halted;
     /// <summary>Counts every stop. Words that were still being transcribed when it changed are dropped.</summary>
@@ -85,7 +91,7 @@ internal sealed class Engine
     private CancellationTokenSource? hide;
     private long grace;
     private Task<Shot?>? early;
-    /// <summary>The last app in front that was not OsmoDive.</summary>
+    /// <summary>The last app in front that was not Stella.</summary>
     public nint LastApp { get; set; }
 
     private static readonly string BrainFolder = Path.Combine(Settings.LocalFolder, "brain");
@@ -136,11 +142,11 @@ internal sealed class Engine
             AppNameCache.Write(Path.Combine(BrainFolder, AppNameCache.FileName), names);
             AppLog.Info("start", $"apps read in {(int)appsMs} ms ({names.Count}); AI started {(early ? "before" : "after")} the apps");
         }
-        catch (BrainError e) { SetClaude(e.Message, false); }
+        catch (BrainError e) { SetApi(e.Message, false); }
         catch (Exception e)
         {
             Native.Log("start", e);
-            SetClaude("OsmoDive could not start. Quit it from the tray and open it again.", false);
+            SetApi("Stella could not start. Quit it from the tray and open it again.", false);
         }
     }
 
@@ -151,54 +157,114 @@ internal sealed class Engine
         screen.Dispose();
     }
 
-    // ---- Claude ------------------------------------------------------------------------------------------------
+    // ---- Gemini ------------------------------------------------------------------------------------------------
 
-    private void SetClaude(string text, bool ready) { Claude = text; ClaudeReady = ready; Changed?.Invoke(); }
+    private void SetApi(string text, bool ready) { ApiStatus = text; ApiReady = ready; Changed?.Invoke(); }
 
-    /// <summary>Starts new AI sessions with these app names, stops any earlier ones, and checks the Claude sign-in.</summary>
-    private void UseBrains(IReadOnlyList<string> names)
+    /// <summary>Rebuilds Gemini sessions with current .env / environment config and app names.</summary>
+    public void ReloadConfig()
     {
-        var old = (fast, spare, strong);
-        (fast, spare, strong) = settings.Model.Brains(BrainFolder, names, null);
-        brainsVersion++;
-        old.fast?.Stop(); old.spare?.Stop(); old.strong?.Stop();
-        _ = CheckClaude();
+        Config = StellaConfig.Load();
+        if (apps is not null) UseBrains(AppNameCache.Clean(apps.Names));
+        else CheckApiKey();
     }
+
+    /// <summary>Saves a pasted Gemini API key into .env and reloads Stella's AI sessions.</summary>
+    public string SaveApiKey(string key)
+    {
+        var path = StellaConfig.SaveApiKey(key);
+        ReloadConfig();
+        return path;
+    }
+
+    private CancellationTokenSource? switchCts;
 
     /// <summary>
-    /// Finds claude.exe, then spends the slow first turn now (the Mac warms the same way). A failure here means not installed
-    /// or not signed in. The second quick session warms at the same time, as on the Mac, instead of after the check.
+    /// Immediately switches between "gemini" and "ollama" in memory and persists AI_PROVIDER to .env.
+    /// Cancels any active request so switching back to Gemini always works even if Ollama is down or loading.
     /// </summary>
-    public async Task CheckClaude()
+    public void SwitchProvider(string provider)
     {
-        if (fast is null) return;
-        var version = brainsVersion;
-        var clock = Stopwatch.StartNew();
+        var target = string.Equals(provider, "ollama", StringComparison.OrdinalIgnoreCase) ? "ollama" : "gemini";
         try
         {
-            if (ClaudeSession.Executable() is null) { SetClaude(InstallText, false); Usage.Setup("claude_code", "failed", "not_installed"); return; }
+            switchCts?.Cancel();
+            switchCts?.Dispose();
+            switchCts = new CancellationTokenSource();
+            var ct = switchCts.Token;
+            DebugLog.Write($"[Provider Switch] Switching to '{target}'");
+            Stop();
+            ct.ThrowIfCancellationRequested();
+            StellaConfig.SaveProvider(target);
+            ReloadConfig();
+            DebugLog.Write($"[Provider Switch] Active provider is now '{Config.Provider}' ({Config.ActiveModelName})");
         }
-        catch (BrainError e) { SetClaude(e.Message, false); Usage.Setup("claude_code", "failed", "not_installed"); return; }
-        SetClaude("Checking Claude Code for Windows", false);
-        // The second quick session has its own slow first turn. Spend it now too, alongside the check.
-        if (spare is not null && !ReferenceEquals(spare, fast)) spare.Warm();
-        try
+        catch (OperationCanceledException) { }
+        catch (Exception e)
         {
-            await foreach (var _ in fast.Lines("App: none\nTargets:\n(none)\nRequest: reply done")) { }
-            if (version != brainsVersion) return;
-            SetClaude("Claude Code for Windows, signed in", true);
-            AppLog.Info("claude", $"ready in {(int)clock.Elapsed.TotalMilliseconds} ms");
-            Usage.Setup("claude_code", "done");
+            Native.Log("switch provider", e);
+            DebugLog.Exception("SwitchProvider", e);
+            SetApi($"Could not switch to {target}: {e.Message}", false);
         }
-        catch (BrainError e) { if (version != brainsVersion) return; SetClaude(e.Message + " " + SignInText, false); Usage.Setup("claude_code", "failed", "signed_out"); }
-        catch (OperationCanceledException) { if (version != brainsVersion) return; SetClaude("Claude Code for Windows is installed", false); }
+        finally
+        {
+            Changed?.Invoke();
+        }
     }
 
-    private static string Explain(BrainError e)
+    /// <summary>Starts new Gemini sessions with these app names and checks whether GEMINI_API_KEY is configured.</summary>
+    private void UseBrains(IReadOnlyList<string> names)
     {
-        try { if (ClaudeSession.Executable() is null) return InstallText; }
-        catch (BrainError cmd) { return cmd.Message; }
-        return e.Message.Contains("signed in", StringComparison.OrdinalIgnoreCase) ? e.Message + " " + SignInText : e.Message;
+        Config = StellaConfig.Load();
+        var old = (fast, spare, strong);
+        (fast, spare, strong) = ModelChoice.Brains(Config, names);
+        brainsVersion++;
+        old.fast?.Stop(); old.spare?.Stop(); old.strong?.Stop();
+        CheckApiKey();
+    }
+
+    /// <summary>Checks Stella's configured AI provider (Ollama or Gemini) without burning cloud quota at startup.</summary>
+    public void CheckApiKey()
+    {
+        Config = StellaConfig.Load();
+        if (Config.IsOllama)
+        {
+            SetApi($"Ollama ready ({Config.OllamaModel})", Config.IsReady);
+            return;
+        }
+        if (!Config.HasApiKey)
+        {
+            SetApi(MissingKeyText, false);
+            return;
+        }
+        SetApi($"Gemini ready ({Config.Model})", true);
+    }
+
+    /// <summary>Explicitly tests the active AI provider (Ollama or Gemini) when the user clicks Test in Settings.</summary>
+    public async Task TestApiKeyAsync()
+    {
+        Config = StellaConfig.Load();
+        var version = brainsVersion;
+        if (Config.IsOllama)
+        {
+            SetApi($"Checking Ollama ({Config.OllamaModel})...", false);
+            var (okOllama, msgOllama) = await OllamaSession.CheckAsync(Config);
+            if (version != brainsVersion) return;
+            SetApi(msgOllama, okOllama);
+            return;
+        }
+        if (!Config.HasApiKey) { SetApi(MissingKeyText, false); return; }
+        SetApi("Testing Gemini key...", false);
+        var (ok, message) = await GeminiSession.CheckKeyAsync(Config);
+        if (version != brainsVersion) return;
+        SetApi(ok ? $"Gemini ready ({Config.Model})" : message, ok);
+    }
+
+    private string Explain(BrainError e)
+    {
+        if (!Config.IsOllama && !Config.HasApiKey) return MissingKeyText;
+        if (e.IsQuota) Notify?.Invoke(e.Message);
+        return e.Message;
     }
 
     // ---- talking -----------------------------------------------------------------------------------------------
@@ -250,7 +316,7 @@ internal sealed class Engine
         heardTimes = null;
     }
 
-    /// <summary>OsmoDive's own windows, the taskbar, Start and search are never the thing to control: go back to the last app.</summary>
+    /// <summary>Stella's own windows, the taskbar, Start and search are never the thing to control: go back to the last app.</summary>
     public void StepAside()
     {
         var front = Native.GetForegroundWindow();
@@ -302,7 +368,7 @@ internal sealed class Engine
         if (Question is not null) { Reply(YesWords.Contains(Router.Key(text))); return; }
         text = OpenTalk.Direct(text) ?? text;
         if (job is not null && OpenTalk.Kind(text) == OpenTalkKind.Stop) { Halt(); return; }
-        if (apps is null || fast is null || strong is null) { Finish(apps is null ? "OsmoDive is still starting. Try again in a moment." : Claude); return; }
+        if (apps is null || fast is null || strong is null) { Finish(apps is null ? "Stella is still starting. Try again in a moment." : ApiStatus); return; }
         if (job is not null)
         {
             // People repeat themselves when nothing seems to happen. Doing it twice could send a message twice.
@@ -370,9 +436,23 @@ internal sealed class Engine
         var token = j.Token;
         var first = Here(j);
         j.Start = first?.Exe;
+        DebugLog.Write(first is not null
+            ? $"[Foreground] hwnd={first.Hwnd} app=\"{first.Name}\" exe=\"{first.Exe}\" title=\"{Native.Prefix(first.Title, 80)}\""
+            : "[Foreground] hwnd=0 app=\"Desktop (no active app window)\"");
         switch (router.Match(j.Text, clock.Elapsed.TotalSeconds))
         {
             case Local.Stop: Show(j, "Stopped"); return;
+            case Local.WindowOp wo:
+            {
+                j.Mark.Lane = "instant";
+                var target = WindowManager.FindByName(wo.TargetName);
+                if (target == 0 && wo.TargetName is null) target = LastApp;
+                var (ok, msg) = WindowManager.Apply(wo.Action, target, wo.TargetName);
+                if (!ok) throw new DiveError(msg);
+                j.Acted();
+                Show(j, msg);
+                return;
+            }
             case Local.Steps s:
                 if (s.Items[0] is Step.Open o && apps!.Find(o.Name) is null) break;
                 // Later: slow scrolling. The AI scrolls by lines instead.
@@ -405,27 +485,47 @@ internal sealed class Engine
                     await Perform(j, new Step.Click(i + 1), shot);
                     return;
                 }
-                await Plan(j, shot);
+                await Plan(j, shot, tryVision: true);
                 return;
             }
         }
         await Plan(j, await Look(j, scan));
     }
 
-    /// <summary>The app and window this request works in. OsmoDive's own window never counts.</summary>
+    /// <summary>The app and window this request works in. Falls back to LastApp if Desktop, taskbar, or Stella is focused.</summary>
     private Front? Here(Job j)
     {
-        if (Front.Current() is { } f) j.Home = f;
-        return j.Home;
+        if (Front.Current() is { } f)
+        {
+            j.Home = f;
+            LastApp = f.Hwnd;
+            return f;
+        }
+        if (j.Home is { Hwnd: not 0 } h && Native.IsWindow(h.Hwnd) && !Front.IsShell(h.Hwnd))
+            return h;
+        if (LastApp != 0 && Native.IsWindow(LastApp) && Front.Of(LastApp) is { } last)
+        {
+            j.Home = last;
+            return last;
+        }
+        return null;
     }
 
-    private void Follow(Job j) { if (Front.Current() is { } f) j.Home = f; }
+    private static Front DesktopFront() => new(0, 0, 0, "", "Desktop (no active app window)");
+
+    private void Follow(Job j)
+    {
+        if (Front.Current() is { } f) { j.Home = f; LastApp = f.Hwnd; }
+    }
 
     private async Task<Shot> Look(Job j, Task<Shot?>? head = null)
     {
         var token = j.Token;
-        for (int n = 0; n < 25 && Front.Current() is null; n++) await Task.Delay(20, token);
-        var front = Here(j) ?? throw new DiveError("No app in front.");
+        for (int n = 0; n < 10 && Front.Current() is null && LastApp == 0; n++) await Task.Delay(20, token);
+        var front = Here(j);
+        // Never abort on Desktop / taskbar focus: return a Desktop shot so global commands (open/web/AI) still run.
+        if (front is null)
+            return new Shot(DesktopFront(), RectD.Zero, Array.Empty<Item>(), true, 0);
         if (Blocked(front)) return new Shot(front, RectD.Zero, Array.Empty<Item>(), true, 0) { Blocked = true };
         if (head is not null && await head is { } ready && ready.Front.Same(front) && (ready.HasPage || awakeWindows.Contains(front.Hwnd))) { j.Mark.Scan = ready.Ms; return ready; }
         var found = await Task.Run(() => screen.Scan(front), token);
@@ -519,10 +619,10 @@ internal sealed class Engine
         return Done.Lines(talk.Select(t => (t.Done, (int)((now - t.At) / 60_000))).ToList());
     }
 
-    private async Task Plan(Job j, Shot first, string pointing = "")
+    private async Task Plan(Job j, Shot first, string pointing = "", bool tryVision = false)
     {
         var token = j.Token;
-        j.Mark.Lane = "claude";
+        j.Mark.Lane = Config.IsOllama ? "ollama" : "gemini";
         var history = j.Trail;
         var request = j.Text;
         Shot shot = first;
@@ -533,6 +633,12 @@ internal sealed class Engine
         var written = new List<string>(); var before = new List<string>();
         IReadOnlyList<Target> listed = Array.Empty<Target>();
         int repeats = 0, slips = 0;
+        Glimpse? pendingPicture = null;
+        if (settings.LookAtPictures && !shot.Blocked && (tryVision || ScreenCapture.WantsVision(request) || shot.Targets.Count == 0))
+        {
+            pendingPicture = await Task.Run(() => ScreenCapture.Capture(shot.Front, wholeScreen: false), token);
+            if (pendingPicture is not null) { j.LastPicture = pendingPicture; j.PicturesTaken++; }
+        }
         var began = Stopwatch.StartNew();
         for (int round = 0; round < 60; round++)
         {
@@ -545,7 +651,7 @@ internal sealed class Engine
             if (repeats >= 2)
             {
                 if (brain == strong) throw new DiveError(lastMiss ?? "I was not getting any further, so I stopped.");
-                brain = strong!; j.Mark.Lane = "claude-strong"; repeats = 0;
+                brain = strong!; j.Mark.Lane = Config.IsOllama ? "ollama-strong" : "gemini-strong"; repeats = 0;
                 history.Add("stuck: the same steps changed nothing, so find another way"); Show(j, "Trying another way");
             }
             if (began.Elapsed > TimeSpan.FromMinutes(20)) throw new DiveError("That took over 20 minutes, so I stopped.");
@@ -554,15 +660,25 @@ internal sealed class Engine
                 toldBlocked = true;
                 history.Add($"failed: {Prompt.Quote(shot.App, 40)} runs as administrator, so Windows blocks reading and using it. Open another app, or say that it is blocked");
             }
-            var turn = Prompt.Turn(shot.App, shot.Targets, request, Prompt.Recent(history), text: text, pointing: pointing, talk: Recent(), pictures: false);
+            // Keep Ollama prompts small for fast CPU inference: top 40 interactive elements with short labels.
+            var promptTargets = Config.IsOllama && shot.Targets.Count > 40
+                ? shot.Targets.Take(40).Select(t => t with { Label = Native.Prefix(t.Label, 40) }).ToList()
+                : shot.Targets;
+            var turn = Prompt.Turn(shot.App, promptTargets, request, Prompt.Recent(history), text: text, pointing: pointing, talk: Recent(),
+                windows: j.WindowList.Count > 0 ? j.WindowList.Select(w => w.Place).ToList() : null,
+                screens: j.WindowList.Count > 0 ? WindowManager.ScreenBounds() : null,
+                pictures: !Config.IsOllama && settings.LookAtPictures,
+                picture: Config.IsOllama ? null : pendingPicture);
+            var sendPicture = pendingPicture;
+            pendingPicture = null;
             pointing = "";
             var sent = Stopwatch.StartNew();
             j.Mark.Rounds++;
             Phase = Phase.Thinking; Changed?.Invoke();
-            bool reading = false, again = false, ended = false, started = false;
+            bool reading = false, again = false, ended = false, started = false, seeWindow = false, seeScreen = false, listWindows = false;
             try
             {
-                await foreach (var line in brain.Lines(turn, null, token).WithCancellation(token))
+                await foreach (var line in brain.Lines(turn, sendPicture, token).WithCancellation(token))
                 {
                     token.ThrowIfCancellationRequested();
                     var trimmed = line.Trim();
@@ -592,14 +708,23 @@ internal sealed class Engine
                         case Step.Done: ended = true; break;
                         case Step.Look: again = true; break;
                         case Step.Read: again = true; reading = true; j.Mark.Read = true; break;
-                        // Later: pictures, the window list and several requests at once. The AI hears why and plans another way,
-                        // the same way the Mac answers when Look at pictures is off.
-                        case Step.See: history.Add("failed: " + NotYet("see")); again = true; break;
-                        case Step.Windows: history.Add("failed: " + NotYet("windows")); again = true; break;
+                        case Step.See see:
+                            if (!settings.LookAtPictures)
+                                history.Add("failed: Look at pictures is turned off in Stella settings");
+                            else if (j.PicturesTaken >= Glimpse.Most)
+                                history.Add("failed: too many screenshots taken for this request");
+                            else if (see.Whole) seeScreen = true;
+                            else seeWindow = true;
+                            again = true;
+                            break;
+                        case Step.Windows:
+                            listWindows = true;
+                            again = true;
+                            break;
                         case Step.Take t: history.Add("failed: " + NotYet($"take {t.Id}")); again = true; break;
                         case Step.Hard:
                             if (brain == strong) throw new DiveError("That one is too hard for now.");
-                            brain = strong!; j.Mark.Lane = "claude-strong"; again = true; Show(j, "Thinking harder");
+                            brain = strong!; j.Mark.Lane = Config.IsOllama ? "ollama-strong" : "gemini-strong"; again = true; Show(j, "Thinking harder");
                             break;
                         case Step.Note n: history.Add("note: " + Prompt.Quote(n.Text, 600)); break;
                         case Step.Say s: Show(j, s.Text); j.Mark.Said = true; break;
@@ -621,15 +746,21 @@ internal sealed class Engine
                     }
                 }
             }
-            catch (BrainError)
+            catch (BrainError be)
             {
-                // Every step so far is in the history, so a new turn can go on from here.
-                if (++slips > 2) throw;
+                // Fail immediately on timeout or Ollama errors so the UI never hangs retrying.
+                if (be.IsTimeout || Config.IsOllama || ++slips > 2) throw;
                 again = true; started = true;
             }
             // A stopped run ends the stream early. That is not a bad plan.
             token.ThrowIfCancellationRequested();
-            if (!started) throw new DiveError("I got a plan I could not read, so I stopped.");
+            DebugLog.Write($"[Parsed Steps] round={round + 1} provider={Config.Provider} steps={j.Mark.Steps} count={written.Count} started={started} again={again} ended={ended}");
+            if (!started)
+            {
+                var emptyMsg = Config.IsOllama ? "Ollama returned no action" : "Gemini returned no action";
+                Notify?.Invoke(emptyMsg);
+                throw new DiveError(emptyMsg);
+            }
             if (!again && !ended)
             {
                 if (++slips > 3) throw new DiveError("The plan broke off part way, so I stopped. Check the screen.");
@@ -637,6 +768,14 @@ internal sealed class Engine
             }
             if (!again) { finished = true; break; }
             shot = await Settled(j);
+            if (listWindows)
+                j.WindowList = WindowManager.ListOpenWindows();
+            if ((seeWindow || seeScreen) && settings.LookAtPictures && !shot.Blocked && j.PicturesTaken < Glimpse.Most)
+            {
+                pendingPicture = await Task.Run(() => ScreenCapture.Capture(shot.Front, wholeScreen: seeScreen), token);
+                if (pendingPicture is not null) { j.LastPicture = pendingPicture; j.PicturesTaken++; }
+                else history.Add("failed: could not take a screenshot (password apps are never captured)");
+            }
             if (reading)
                 foreach (var line in shot.Blocked ? new List<string>() : await Task.Run(() => screen.Words(shot.Front), token))
                     if (!text.Contains(line)) text.Add(line);
@@ -710,15 +849,46 @@ internal sealed class Engine
         switch (step)
         {
             case Step.Look or Step.Read or Step.See or Step.Windows or Step.Note or Step.Hard or Step.Say or Step.Done or Step.Take: return null;
-            // Later: pictures, slow scrolling, going back to an earlier request and windows by place.
-            case Step.Point: throw new Miss(NotYet("point"));
             case Step.Glide: throw new Miss(NotYet("slow scrolling") + ": use scroll down 25");
             case Step.Back b: throw new Miss(NotYet($"back {b.Id}"));
-            case Step.Window: throw new Miss(NotYet("window"));
+            case Step.Window w:
+            {
+                var entry = j.WindowList.FirstOrDefault(x => x.Place.Id == w.N);
+                if (entry.Hwnd == 0 || !Native.IsWindow(entry.Hwnd))
+                    throw new Miss($"Window {w.N} is no longer open.");
+                var appName = Front.Of(entry.Hwnd)?.Name ?? entry.Place.App;
+                var bundle = Front.Of(entry.Hwnd)?.Exe ?? "";
+                await Settle(j, Safety.CheckWindow(appName, bundle, j.Text));
+                j.Token.ThrowIfCancellationRequested();
+                Native.Raise(entry.Hwnd);
+                j.Acted();
+                if (Front.Of(entry.Hwnd) is { } moved) j.Home = moved;
+                return $"switched to window {w.N}";
+            }
+            case Step.Point p:
+            {
+                if (j.LastPicture is not { } pic) throw new Miss("Take a screenshot with see before using point.");
+                if (pic.Place(p.X, p.Y) is not { } pt) throw new Miss("That point is outside the screenshot.");
+                var frontHere = Front.Current() ?? throw new DiveError("No app in front.");
+                NotBlocked(frontHere);
+                var hit = shot?.Items.LastOrDefault(i => i.Target.Rect.Contains(pt))?.Target;
+                await Gate(j, p, hit, null, frontHere.Exe);
+                j.Token.ThrowIfCancellationRequested();
+                Input.Click(pt);
+                j.Acted();
+                Follow(j);
+                return $"clicked {Prompt.Quote(p.Name, 40)} at {p.X},{p.Y}";
+            }
         }
-        var home = Here(j) ?? throw new DiveError("No app in front.");
+        var home = Here(j);
+        var isGlobal = step is Step.Open or Step.Web or Step.Notifications;
+        if (home is null)
+        {
+            if (!isGlobal) throw new Miss("No app window is focused right now. Open an app first.");
+            home = DesktopFront();
+        }
         // The list came from another window, so it needs a new look.
-        if (shot is not null && !shot.Front.Same(home)) return null;
+        if (!isGlobal && shot is not null && !shot.Front.Same(home)) return null;
         Phase = Phase.Acting;
         if (Describe(step) is { Length: > 0 } words) Show(j, words);
         var beforeWindow = Native.GetForegroundWindow();
@@ -824,7 +994,12 @@ internal sealed class Engine
             {
                 NotBlocked(front);
                 var was = (await Task.Run(() => screen.Focus(front), token))?.Target;
-                await Gate(j, step, null, was, front.Exe);
+                // Extra safety confirmation before system shutdown/restart or closing windows.
+                var combo = string.Join("+", Keys.Modifiers.Where(k.Keys.Contains).Concat(k.Keys.Where(x => !Keys.Modifiers.Contains(x))));
+                if (combo == "alt+f4")
+                    await Settle(j, new Verdict.Confirm($"Close {front.Name}? Unsaved work could be lost."));
+                else
+                    await Gate(j, step, null, was, front.Exe);
                 Same(front);
                 await Unmoved(front, was, token);
                 Input.Keys(k.Keys); j.Acted();

@@ -12,8 +12,8 @@
     <RuntimeIdentifiers>win-x64;win-arm64</RuntimeIdentifiers>
     <ApplicationManifest>app.manifest</ApplicationManifest>
     <RootNamespace>OsmoDive.App</RootNamespace>
-    <AssemblyName>OsmoDive</AssemblyName>
-    <Product>OsmoDive</Product>
+    <AssemblyName>Stella</AssemblyName>
+    <Product>Stella</Product>
     <!-- One version for Mac and Windows: the VERSION file at the top of the clone. -->
     <Version>$([System.IO.File]::ReadAllText('$(MSBuildThisFileDirectory)../../../VERSION').Trim())</Version>
     <StartupObject>OsmoDive.App.Program</StartupObject>
@@ -41,18 +41,8 @@
   </ItemGroup>
 
   <ItemGroup>
-    <!-- The swap step of an update. It runs from %LOCALAPPDATA%\OsmoDive\update after OsmoDive quits. -->
-    <None Include="Update.cmd" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
-  </ItemGroup>
-
-  <ItemGroup>
-    <!-- The tray icon, in every size Windows asks for. Made from Support/Dive.icns. -->
+    <!-- The tray icon, in every size Windows asks for. -->
     <EmbeddedResource Include="OsmoDive.ico" LogicalName="OsmoDive.ico" />
-  </ItemGroup>
-
-  <ItemGroup Condition="'$(OsmoDivePostHogKey)' != ''">
-    <!-- A build can use its own PostHog project key: dotnet build -p:OsmoDivePostHogKey=phc_... Otherwise Core's constant is used. -->
-    <AssemblyMetadata Include="OsmoDivePostHogKey" Value="$(OsmoDivePostHogKey)" />
   </ItemGroup>
 
   <ItemGroup>

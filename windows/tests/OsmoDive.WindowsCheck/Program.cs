@@ -31,7 +31,7 @@ internal static class Program
         var outDir = Arg(args, "--out") ?? Path.Combine("out", "check");
         Directory.CreateDirectory(outDir);
         var r = new Report(outDir);
-        r.Note($"OsmoDive Windows check on {Environment.OSVersion.VersionString}, {RuntimeInformation.ProcessArchitecture}, {Environment.ProcessorCount} cores");
+        r.Note($"Stella Windows check on {Environment.OSVersion.VersionString}, {RuntimeInformation.ProcessArchitecture}, {Environment.ProcessorCount} cores");
         Front? notepad = null;
         try
         {
@@ -162,7 +162,7 @@ internal static class Program
         var token = new CancellationTokenSource(TimeSpan.FromSeconds(60)).Token;
 
         // Typing.
-        const string typed = "hello from OsmoDive 123 (test)";
+        const string typed = "hello from Stella 123 (test)";
         var clock = Stopwatch.StartNew();
         await Input.Type(typed, StillNotepad, NoKey, token);
         var typeMs = clock.ElapsedMilliseconds;

@@ -3,6 +3,8 @@ using System.Text.RegularExpressions;
 
 namespace OsmoDive.Core;
 
+public enum WindowAction { SnapLeft, SnapRight, Maximize, Minimize, Restore, Center }
+
 /// <summary>Commands that run with no model call. Grammar ported from Freefall (instant.py) and OpenSky (commands.js), both MIT.</summary>
 public abstract record Local
 {
@@ -13,6 +15,7 @@ public abstract record Local
     }
     public sealed record ClickLabel(string Label) : Local;
     public sealed record ClickPointer(int Count, bool Right) : Local;
+    public sealed record WindowOp(WindowAction Action, string? TargetName = null) : Local;
     public sealed record Stop : Local;
 
     internal static Local One(Step s) => new Steps(new[] { s });
@@ -56,6 +59,7 @@ public sealed class Router
         var text = Clean(raw); var low = text.ToLowerInvariant();
         if (text.Length == 0) return null;
         if (new[] { "stop", "cancel", "stop it", "never mind", "nevermind" }.Contains(low)) return new Local.Stop();
+        if (MatchWindowOp(low) is { } winOp) return winOp;
         string? Rest(string verb) => low.StartsWith(verb + " ", StringComparison.Ordinal) ? Core.Text.TrimSpaces(text[(verb.Length + 1)..]) : null;
 
         if (lastScroll is { } last && now - last.At < 15)
@@ -108,6 +112,31 @@ public sealed class Router
         }
         foreach (var verb in new[] { "click on", "click", "tap", "press", "hit", "choose", "select" })
             if (Rest(verb) is { } label) return new Local.ClickLabel(label);
+        return null;
+    }
+
+    /// <summary>Matches fast Win32 window placement commands ("snap left", "maximize chrome", "center window", etc.).</summary>
+    private static Local.WindowOp? MatchWindowOp(string low)
+    {
+        static string? CleanTarget(string raw)
+        {
+            var t = Strip(raw.Trim(), @"(?i)^(?:the |this |my |active |current )+");
+            t = Strip(t, @"(?i)\s+(?:window|app)$").Trim();
+            return t.Length == 0 || t is "it" or "this" or "that" or "window" ? null : t;
+        }
+
+        if (Regex.Match(low, @"^(?:snap|move|dock|put)(?: (.+?))? (?:to the )?left(?: half| side)?$", RegexOptions.CultureInvariant) is { Success: true } sl)
+            return new Local.WindowOp(WindowAction.SnapLeft, CleanTarget(sl.Groups[1].Value));
+        if (Regex.Match(low, @"^(?:snap|move|dock|put)(?: (.+?))? (?:to the )?right(?: half| side)?$", RegexOptions.CultureInvariant) is { Success: true } sr)
+            return new Local.WindowOp(WindowAction.SnapRight, CleanTarget(sr.Groups[1].Value));
+        if (Regex.Match(low, @"^(?:maximize|full ?screen)(?: (.+))?$", RegexOptions.CultureInvariant) is { Success: true } mx)
+            return new Local.WindowOp(WindowAction.Maximize, CleanTarget(mx.Groups[1].Value));
+        if (Regex.Match(low, @"^minimize(?: (.+))?$", RegexOptions.CultureInvariant) is { Success: true } mn)
+            return new Local.WindowOp(WindowAction.Minimize, CleanTarget(mn.Groups[1].Value));
+        if (Regex.Match(low, @"^(?:restore|unmaximize)(?: (.+))?$", RegexOptions.CultureInvariant) is { Success: true } rs)
+            return new Local.WindowOp(WindowAction.Restore, CleanTarget(rs.Groups[1].Value));
+        if (Regex.Match(low, @"^center(?: (.+))?$", RegexOptions.CultureInvariant) is { Success: true } ct)
+            return new Local.WindowOp(WindowAction.Center, CleanTarget(ct.Groups[1].Value));
         return null;
     }
 

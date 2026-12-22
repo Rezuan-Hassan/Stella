@@ -4,7 +4,7 @@ using System.Text;
 namespace OsmoDive.App;
 
 /// <summary>
-/// %LOCALAPPDATA%\OsmoDive\logs\app.log: what failed and where (type, message, stack). It never holds what the owner
+/// %LOCALAPPDATA%\Stella\logs\app.log: what failed and where (type, message, stack). It never holds what the user
 /// said or typed. At 1 MB it moves to app.1.log and starts again, so it never grows past about 2 MB.
 /// </summary>
 internal static class AppLog
@@ -31,7 +31,7 @@ internal static class AppLog
 
     private static void Write(string line)
     {
-        System.Diagnostics.Debug.WriteLine("OsmoDive " + line);
+        System.Diagnostics.Debug.WriteLine("Stella " + line);
         try
         {
             lock (Gate)
@@ -43,5 +43,60 @@ internal static class AppLog
             }
         }
         catch (Exception) { /* A log that cannot be written must never break the app. */ }
+    }
+}
+
+/// <summary>
+/// Lightweight diagnostic log written to windows/stella-debug.log (falls back to %LOCALAPPDATA%\Stella\logs\stella-debug.log)
+/// capturing startup steps, lifecycle events, and unhandled exceptions without showing MessageBox popups.
+/// </summary>
+internal static class DebugLog
+{
+    private static readonly object Gate = new();
+    private static string? cachedPath;
+
+    public static string FilePath => cachedPath ??= ResolvePath();
+
+    private static string ResolvePath()
+    {
+        try
+        {
+            var dir = AppContext.BaseDirectory;
+            for (int depth = 0; depth < 7 && !string.IsNullOrEmpty(dir); depth++)
+            {
+                if (File.Exists(Path.Combine(dir, "OsmoDive.Windows.slnx")))
+                    return Path.Combine(dir, "stella-debug.log");
+                var winDir = Path.Combine(dir, "windows");
+                if (File.Exists(Path.Combine(winDir, "OsmoDive.Windows.slnx")))
+                    return Path.Combine(winDir, "stella-debug.log");
+                dir = Path.GetDirectoryName(dir) ?? "";
+            }
+            var cwd = Environment.CurrentDirectory;
+            if (File.Exists(Path.Combine(cwd, "OsmoDive.Windows.slnx")))
+                return Path.Combine(cwd, "stella-debug.log");
+        }
+        catch { }
+        return Path.Combine(AppLog.Folder, "stella-debug.log");
+    }
+
+    public static void Write(string message)
+    {
+        try
+        {
+            lock (Gate)
+            {
+                var path = FilePath;
+                var dir = Path.GetDirectoryName(path);
+                if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+                File.AppendAllText(path, $"{DateTime.Now:yyyy-MM-dd HH:mm:ss.fff} [pid={Environment.ProcessId}] {message}{Environment.NewLine}");
+            }
+        }
+        catch { }
+    }
+
+    public static void Exception(string source, Exception? ex)
+    {
+        if (ex is null) { Write($"EXCEPTION [{source}]: (null)"); return; }
+        Write($"EXCEPTION [{source}]: {ex.GetType().FullName}: {ex.Message}{Environment.NewLine}{ex.StackTrace}");
     }
 }

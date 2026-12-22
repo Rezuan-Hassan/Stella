@@ -112,12 +112,11 @@ public class CoreTests
     [Fact]
     public void NamingAndPointing()
     {
-        Assert.True(OpenTalk.Direct("Dive, open Notes") == "open Notes" && OpenTalk.Direct("Hey Dive open Notes") == "open Notes");
-        Assert.True(OpenTalk.Direct("Osmo Dive, open Notes") == "open Notes" && OpenTalk.Direct("hey osmodive open Notes") == "open Notes" && OpenTalk.Direct("Osmo, open Notes") is null);
-        Assert.True(OpenTalk.Direct("Dive into the report") is null && OpenTalk.Direct("Dive") is null && OpenTalk.Direct("open Dive now") is null);
-        foreach (var t in new[] { "Osmo Dive.", "OsmoDive", "Hey, Osmo Drive!", "Ozmo dive?" }) Assert.True(OpenTalk.Calls(t), t);
-        Assert.True(OpenTalk.Direct("Ozmo drive, open Notes") == "open Notes" && !OpenTalk.Calls("Osmo Dive, open Notes") && !OpenTalk.Calls("open Notes")
-                    && OpenTalk.Direct("Osmo died, open notes.") == "open notes." && OpenTalk.Direct("drive to work") is null);
+        Assert.True(OpenTalk.Direct("Stella, open Notes") == "open Notes" && OpenTalk.Direct("Hey Stella open Notes") == "open Notes");
+        Assert.True(OpenTalk.Direct("OK Stella, open Notes") == "open Notes" && OpenTalk.Direct("hey stella, open Notes") == "open Notes" && OpenTalk.Direct("open Notes") is null);
+        Assert.True(OpenTalk.Direct("Stella") is null && OpenTalk.Direct("open Stella now") is null);
+        foreach (var t in new[] { "Stella.", "Stella", "Hey, Stella!", "Okay Stella?" }) Assert.True(OpenTalk.Calls(t), t);
+        Assert.True(!OpenTalk.Calls("Stella, open Notes") && !OpenTalk.Calls("open Notes"));
         Assert.True(OpenTalk.Points("what is this") && OpenTalk.Points("Click that one") && !OpenTalk.Points("open Notes"));
         Assert.Contains("\nThe owner is pointing at control 3\nRequest: open this",
             Prompt.Turn("A", Array.Empty<Target>(), "open this", Array.Empty<string>(), pointing: "The owner is pointing at control 3"));

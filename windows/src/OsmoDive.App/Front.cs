@@ -48,42 +48,69 @@ internal sealed record Front(nint Hwnd, int Pid, int AppPid, string Exe, string 
     {
         if (hwnd == 0) return null;
         if (!shell && IsShell(hwnd)) return null;
-        var pid = Native.Pid(hwnd);
+        int pid;
+        try { pid = Native.Pid(hwnd); }
+        catch (Exception e) { Native.Log("front pid", e); return null; }
         if (pid == 0 || pid == Environment.ProcessId) return null;
         var appPid = pid;
-        var path = ExePathOf(pid);
+        string? path = null;
+        try { path = ExePathOf(pid); }
+        catch (Exception e) { Native.Log("front exe", e); }
         if (string.Equals(Path.GetFileName(path ?? ""), FrameHost, StringComparison.OrdinalIgnoreCase))
         {
             // The real Store app is a child window of another process.
             var inner = 0;
-            Native.EnumChildWindows(hwnd, (child, _) =>
-            {
-                var p = Native.Pid(child);
-                if (p != pid && p != 0) { inner = p; return false; }
-                return true;
-            }, 0);
-            if (inner != 0) { appPid = inner; path = ExePathOf(inner) ?? path; }
-        }
-        var exe = Path.GetFileName(path ?? "");
-        return new Front(hwnd, pid, appPid, exe, NameOf(path, hwnd));
-    }
-
-    private static string? ExePathOf(int pid) => Native.ExePath(pid);
-
-    /// <summary>The name people use for the app: the program's description ("Notepad"), else its file name.</summary>
-    private static string NameOf(string? path, nint hwnd)
-    {
-        if (string.IsNullOrEmpty(path)) return "App";
-        return Names.GetOrAdd(path, p =>
-        {
             try
             {
-                var d = FileVersionInfo.GetVersionInfo(p).FileDescription?.Trim();
-                if (!string.IsNullOrEmpty(d) && d.Length <= 40) return d;
+                Native.EnumChildWindows(hwnd, (child, _) =>
+                {
+                    var p = Native.Pid(child);
+                    if (p != pid && p != 0) { inner = p; return false; }
+                    return true;
+                }, 0);
+                if (inner != 0) { appPid = inner; path = ExePathOf(inner) ?? path; }
             }
-            catch (Exception e) { Native.Log("name", e); }
-            return Path.GetFileNameWithoutExtension(p);
-        });
+            catch (Exception e) { Native.Log("front child", e); }
+        }
+        var exe = Path.GetFileName(path ?? "");
+        return new Front(hwnd, pid, appPid, exe, NameOf(path, hwnd, appPid));
+    }
+
+    private static string? ExePathOf(int pid)
+    {
+        try { return Native.ExePath(pid); }
+        catch { return null; }
+    }
+
+    /// <summary>The name people use for the app: file description, process name, or window title fallback for elevated windows.</summary>
+    private static string NameOf(string? path, nint hwnd, int pid)
+    {
+        if (!string.IsNullOrEmpty(path))
+        {
+            return Names.GetOrAdd(path, p =>
+            {
+                try
+                {
+                    var d = FileVersionInfo.GetVersionInfo(p).FileDescription?.Trim();
+                    if (!string.IsNullOrEmpty(d) && d.Length <= 40) return d;
+                }
+                catch (Exception e) { Native.Log("name", e); }
+                return Path.GetFileNameWithoutExtension(p);
+            });
+        }
+        try
+        {
+            using var proc = Process.GetProcessById(pid);
+            if (!string.IsNullOrWhiteSpace(proc.ProcessName)) return proc.ProcessName;
+        }
+        catch { /* Elevated/protected process: fall back to window title below. */ }
+        try
+        {
+            var title = Native.Title(hwnd);
+            if (!string.IsNullOrWhiteSpace(title)) return Native.Prefix(title.Trim(), 40);
+        }
+        catch { }
+        return "App";
     }
 
     /// <summary>

@@ -10,55 +10,69 @@ namespace OsmoDive.App;
 
 internal static class Program
 {
-    private const string MutexName = "Local\\OsmoDive.Windows.SingleInstance";
-    private const string ShowName = "Local\\OsmoDive.Windows.ShowSettings";
+    private const string MutexName = "Local\\Stella.Windows.SingleInstance";
+    private const string ShowName = "Local\\Stella.Windows.ShowSettings";
     private static Main? running;
 
     [STAThread]
     public static int Main()
     {
+        DebugLog.Write($"Main entered (baseDir={AppContext.BaseDirectory}, cwd={Environment.CurrentDirectory})");
         AppDomain.CurrentDomain.UnhandledException += (_, e) =>
         {
-            if (e.ExceptionObject is Exception ex) { Log("crash", ex); Usage.Error(ex, "crash", true); }
+            if (e.ExceptionObject is Exception ex) { Log("crash", ex); DebugLog.Exception($"AppDomain.UnhandledException terminating={e.IsTerminating}", ex); Usage.Error(ex, "crash", true); }
+            else DebugLog.Write($"EXCEPTION [AppDomain.UnhandledException terminating={e.IsTerminating}]: {e.ExceptionObject}");
             // The process ends now. Without this the tray keeps a dead icon until the mouse passes over it.
             running?.RemoveTray();
         };
-        TaskScheduler.UnobservedTaskException += (_, e) => { Log("task", e.Exception); Usage.Error(e.Exception, "task", false); e.SetObserved(); };
+        TaskScheduler.UnobservedTaskException += (_, e) =>
+        {
+            Log("task", e.Exception);
+            DebugLog.Exception("TaskScheduler.UnobservedTaskException", e.Exception);
+            Usage.Error(e.Exception, "task", false);
+            e.SetObserved();
+        };
 
         using var mutex = new Mutex(true, MutexName, out var first);
+        DebugLog.Write($"SingleInstance mutex: first={first}");
         if (!first)
         {
-            // OsmoDive runs already. Started again, it opens the settings of the running one. This process was just started
+            // Stella runs already. Started again, it opens the settings of the running one. This process was just started
             // by the owner, so it may hand the right to come to the front over to the running one.
+            DebugLog.Write("Second instance detected; signaling running instance and exiting 0");
             try
             {
                 AllowSetForegroundWindow(ASFW_ANY);
                 using var show = EventWaitHandle.OpenExisting(ShowName);
                 show.Set();
             }
-            catch (Exception e) { Log("second start", e); }
+            catch (Exception e) { Log("second start", e); DebugLog.Exception("second start signal", e); }
             return 0;
         }
-        AppLog.Info("start", $"OsmoDive {typeof(Program).Assembly.GetName().Version} on {Environment.OSVersion.VersionString}, {System.Runtime.InteropServices.RuntimeInformation.ProcessArchitecture}");
-        ClaudeSession.Diagnostics = text => AppLog.Info("claude", text);
+        AppLog.Info("start", $"Stella {typeof(Program).Assembly.GetName().Version} on {Environment.OSVersion.VersionString}, {System.Runtime.InteropServices.RuntimeInformation.ProcessArchitecture}");
+        GeminiSession.Diagnostics = text => { AppLog.Info("gemini", text); DebugLog.Write(text); };
+        OllamaSession.Diagnostics = text => { AppLog.Info("ollama", text); DebugLog.Write(text); };
         using var signal = new EventWaitHandle(false, EventResetMode.AutoReset, ShowName);
         var app = new Application { ShutdownMode = ShutdownMode.OnExplicitShutdown };
         var main = running = new Main(app.Dispatcher);
         app.DispatcherUnhandledException += (_, e) =>
         {
             Log("ui", e.Exception);
+            DebugLog.Exception("DispatcherUnhandledException", e.Exception);
             Usage.Error(e.Exception, "ui", false);
             e.Handled = true;
             main.Oops();
         };
-        app.Startup += (_, _) => main.Start();
-        app.Exit += (_, _) => main.Dispose();
+        app.Startup += (_, _) => { DebugLog.Write("Application.Startup"); main.Start(); };
+        app.Exit += (_, e) => { DebugLog.Write($"Application.Exit (exitCode={e.ApplicationExitCode})"); main.Dispose(); };
         var waiter = new Thread(() =>
         {
-            while (signal.WaitOne()) app.Dispatcher.BeginInvoke(main.OpenSettings);
-        }) { IsBackground = true, Name = "OsmoDive second start" };
+            while (signal.WaitOne()) { DebugLog.Write("Second-start signal received"); app.Dispatcher.BeginInvoke(main.OpenSettings); }
+        }) { IsBackground = true, Name = "Stella second start" };
         waiter.Start();
-        return app.Run();
+        var code = app.Run();
+        DebugLog.Write($"app.Run returned {code}");
+        return code;
     }
 }
 
@@ -69,19 +83,20 @@ internal sealed class Main(Dispatcher ui) : IDisposable
     public Settings Settings { get; } = Settings.Load();
     public Engine Engine { get; private set; } = null!;
     private Overlay? overlay;
+    private ConfirmPopup? confirmPopup;
     private AskBox? ask;
     private SettingsWindow? window;
     private Tray? tray;
-    public Updater? Updater { get; private set; }
     private Hooks? hooks;
     private Speech speech = null!;
+    private HandsFreeListener? handsFree;
     private HwndSource? messages;
     private Desktop.Combo? typeCombo;
     private string? typeComboTaken;
 
     // The talk key: the microphone starts at once, the pill only after the key was held alone for a moment.
     private DispatcherTimer? talkTimer;
-    private bool talkShown, micOn, warnedClaude;
+    private bool talkShown, micOn, warnedApi;
 
     /// <summary>The active microphones for the settings window.</summary>
     public List<MicDevice> MicDevices() => speech.Devices();
@@ -91,6 +106,37 @@ internal sealed class Main(Dispatcher ui) : IDisposable
     {
         Settings.MicDevice = id;
         speech.DeviceId = id;
+        handsFree?.RestartDevice();
+        Settings.Save();
+    }
+
+    public void SetHandsFree(bool on)
+    {
+        Settings.HandsFree = on;
+        Settings.Save();
+        handsFree?.SetEnabled(on);
+        UpdateTray();
+    }
+
+    public void ToggleHandsFree() => SetHandsFree(!Settings.HandsFree);
+
+    public void TogglePauseHandsFree()
+    {
+        if (handsFree is null || !Settings.HandsFree) return;
+        handsFree.SetUserPaused(!handsFree.UserPaused);
+        UpdateTray();
+    }
+
+    public void SwitchProvider(string provider)
+    {
+        Engine?.SwitchProvider(provider);
+        UpdateTray();
+        window?.Refresh();
+    }
+
+    public void UpdateHandsFreeConfig()
+    {
+        handsFree?.UpdateConfig();
         Settings.Save();
     }
     public string? HooksProblem => hooks?.Problem;
@@ -113,26 +159,61 @@ internal sealed class Main(Dispatcher ui) : IDisposable
         speech ??= new Speech();
         Screen.EnableAppAccessibility();
         // The tray comes first: whatever fails after it, the owner can still open settings, read the log or quit.
-        Try("tray", () => tray = new Tray(() => ui.BeginInvoke(OpenAsk, DispatcherPriority.ApplicationIdle), OpenSettings, OpenLogs, () => Application.Current.Shutdown()));
+        Try("tray", () => tray = new Tray(
+            () => ui.BeginInvoke(OpenAsk, DispatcherPriority.ApplicationIdle),
+            OpenSettings,
+            OpenLogs,
+            () => ui.BeginInvoke(ToggleHandsFree),
+            () => ui.BeginInvoke(TogglePauseHandsFree),
+            provider => ui.BeginInvoke(() => SwitchProvider(provider)),
+            () => Application.Current.Shutdown()));
         Try("engine", () =>
         {
             Engine = new Engine(Settings);
-            Engine.Changed += () => { overlay?.Show(Engine); window?.Refresh(); };
+            Engine.Changed += () =>
+            {
+                overlay?.Show(Engine);
+                confirmPopup?.ShowQuestion(Engine.Question);
+                window?.Refresh();
+                var busy = Engine.Running || Engine.Listening || Engine.Phase is Phase.Thinking or Phase.Acting or Phase.Asking;
+                handsFree?.SetBusy(busy, cooldownMs: busy ? 0 : 600);
+                UpdateTray();
+            };
             Engine.Halted += () => { CancelTalk(); speech.Stop(); };
             Engine.AppsLoaded += names => ui.BeginInvoke(() => speech.Vocabulary = names);
+            Engine.Notify += msg => ui.BeginInvoke(() => { handsFree?.SetBusy(true); tray?.Notify("Stella", msg); handsFree?.SetBusy(false, 1200); });
+            GeminiSession.QuotaAlert = msg => ui.BeginInvoke(() => { handsFree?.SetBusy(true); tray?.Notify("Stella — Free limit reached", msg); handsFree?.SetBusy(false, 1200); });
+        });
+        Try("hands-free", () =>
+        {
+            handsFree = new HandsFreeListener(speech, Settings);
+            handsFree.CommandHeard += cmd => ui.BeginInvoke(() =>
+            {
+                if (!Engine.ApiReady) { tray?.Notify("Stella", Engine.ApiStatus); return; }
+                Engine.Heard(cmd);
+            });
+            handsFree.WakeTriggered += () => ui.BeginInvoke(() =>
+            {
+                Engine.Finish("Listening...", longer: false);
+            });
+            handsFree.StateChanged += () => ui.BeginInvoke(UpdateTray);
+            handsFree.Error += msg => ui.BeginInvoke(() => tray?.Notify("Stella Hands-Free", msg));
+            if (Settings.HandsFree) handsFree.SetEnabled(true);
         });
         if (Engine is null) { UpdateTray(); return; }
         Try("overlay", () =>
         {
             overlay = new Overlay();
             overlay.Answered += yes => Engine.Reply(yes);
+            confirmPopup = new ConfirmPopup();
+            confirmPopup.Answered += yes => Engine.Reply(yes);
         });
         Try("typed box", () =>
         {
             ask = new AskBox();
             ask.Sent += (text, app) =>
             {
-                // Give the request back to its app before the box goes, so the request never lands on OsmoDive.
+                // Give the request back to its app before the box goes, so the request never lands on Stella.
                 if (app != 0) Raise(app);
                 ask.Hide();
                 Engine.StepAside();
@@ -152,25 +233,34 @@ internal sealed class Main(Dispatcher ui) : IDisposable
         Try("messages", () =>
         {
             // A hidden top-level window gets the typed-box hotkey, the session lock and sleep. Message-only windows miss broadcasts.
-            var p = new HwndSourceParameters("OsmoDive messages") { Width = 0, Height = 0, WindowStyle = 0, ExtendedWindowStyle = (int)WS_EX_TOOLWINDOW };
+            var p = new HwndSourceParameters("Stella messages") { Width = 0, Height = 0, WindowStyle = 0, ExtendedWindowStyle = (int)WS_EX_TOOLWINDOW };
             messages = new HwndSource(p);
             messages.AddHook(OnMessage);
             RegisterTypeHotkey();
             if (!WTSRegisterSessionNotification(messages.Handle, NOTIFY_FOR_THIS_SESSION)) AppLog.Info("session", "lock notifications are off");
         });
         UpdateTray();
-        Try("updates", () => { Updater = new Updater(Settings, ui, tray, () => Application.Current.Shutdown()); Updater.Start(); });
+        DebugLog.Write($"Startup complete; Welcomed={Settings.Welcomed}, Provider={Engine.Config.Provider}, Model={Engine.Config.ActiveModelName}, Ready={Engine.Config.IsReady}");
         _ = Engine.StartAsync();
-        if (!Settings.Welcomed) ui.BeginInvoke(OpenWelcome, DispatcherPriority.ApplicationIdle);
+        if (!Settings.Welcomed || !Engine.Config.IsReady)
+        {
+            DebugLog.Write("Scheduling OpenWelcome");
+            ui.BeginInvoke(OpenWelcome, DispatcherPriority.ApplicationIdle);
+        }
     }
 
     private static void Try(string part, Action a)
     {
-        try { a(); }
-        catch (Exception e) { Log("start " + part, e); }
+        try
+        {
+            DebugLog.Write($"step '{part}' start");
+            a();
+            DebugLog.Write($"step '{part}' ok");
+        }
+        catch (Exception e) { Log("start " + part, e); DebugLog.Exception("start " + part, e); }
     }
 
-    /// <summary>An unexpected failure on the UI thread. It is logged; the owner sees a short line, and OsmoDive keeps running.</summary>
+    /// <summary>An unexpected failure on the UI thread. It is logged; the user sees a short line, and Stella keeps running.</summary>
     public void Oops()
     {
         try { Engine?.Finish("Something went wrong. Try again."); } catch (Exception e) { Log("oops", e); }
@@ -192,7 +282,27 @@ internal sealed class Main(Dispatcher ui) : IDisposable
         UpdateTray();
     }
 
-    private void UpdateTray() => tray?.SetText(Settings.HotkeyName, typeCombo?.Name, hooks?.Problem);
+    private TrayState CurrentTrayState()
+    {
+        if (Engine is not null)
+        {
+            if (Engine.Listening || talkShown || micOn) return TrayState.Listening;
+            if (Engine.Phase == Phase.Thinking) return TrayState.Thinking;
+            if (Engine.Phase is Phase.Acting or Phase.Asking) return TrayState.Acting;
+        }
+        if (handsFree is { Enabled: true })
+            return handsFree.UserPaused ? TrayState.Paused : TrayState.Listening;
+        return TrayState.Idle;
+    }
+
+    private void UpdateTray() => tray?.SetText(
+        Settings.HotkeyName,
+        typeCombo?.Name,
+        hooks?.Problem,
+        CurrentTrayState(),
+        Settings.HandsFree,
+        handsFree?.UserPaused ?? false,
+        Engine?.Config.IsOllama ?? false);
 
     private nint OnMessage(nint hwnd, int msg, nint wParam, nint lParam, ref bool handled)
     {
@@ -259,6 +369,7 @@ internal sealed class Main(Dispatcher ui) : IDisposable
     private void TalkDown()
     {
         CancelTalk();
+        handsFree?.SetBusy(true);
         // Recording starts now so no word is lost. Nothing shows yet: this may be right Ctrl+C.
         micOn = SpeechSetup.Status.Ready && speech.Start();
         talkTimer = new DispatcherTimer(TimeSpan.FromMilliseconds(Desktop.TalkShowMs), DispatcherPriority.Input, (_, _) => ShowTalk(), ui);
@@ -272,7 +383,7 @@ internal sealed class Main(Dispatcher ui) : IDisposable
         if (!SpeechSetup.Status.Ready)
         {
             // The talk key never starts a download. Setup happens in the window.
-            Engine.Finish(SpeechSetup.Status.Error ?? "Speech is not set up yet. Open OsmoDive to set up Parakeet.", true);
+            Engine.Finish(SpeechSetup.Status.Error ?? "Speech is not set up yet. Open Stella settings to set up Parakeet.", true);
             if (Settings.Welcomed) OpenSettings(); else OpenWelcome();
             return;
         }
@@ -281,12 +392,13 @@ internal sealed class Main(Dispatcher ui) : IDisposable
             Engine.Finish("No microphone. Check Windows Settings, Privacy, Microphone, and let desktop apps use it.", true);
             return;
         }
-        // Once, say plainly that Claude Code is missing or signed out, instead of failing after the words.
-        if (!warnedClaude && !Engine.ClaudeReady && !Engine.Claude.StartsWith("Checking", StringComparison.Ordinal))
+        // Once, say plainly if GEMINI_API_KEY is missing, instead of failing after transcription.
+        if (!warnedApi && !Engine.ApiReady)
         {
-            warnedClaude = true;
+            warnedApi = true;
             speech.Stop(); micOn = false;
-            Engine.Finish(Engine.Claude, true);
+            Engine.Finish(Engine.ApiStatus, true);
+            OpenSettings();
             return;
         }
         talkShown = true;
@@ -305,6 +417,7 @@ internal sealed class Main(Dispatcher ui) : IDisposable
         talkTimer?.Stop(); talkTimer = null;
         if (!talkShown && micOn) speech.Stop();
         micOn = false;
+        handsFree?.SetBusy(Engine?.Running == true, 300);
     }
 
     private async Task TalkUp(bool alone)
@@ -332,10 +445,15 @@ internal sealed class Main(Dispatcher ui) : IDisposable
         try
         {
             var text = await speech.Transcribe(got.Audio, Settings.Speech, CancellationToken.None);
+            DebugLog.Write($"[STT Raw Transcript] mode=push-to-talk text=\"{text}\"");
             // Stop, the session lock and sleep all go through Engine.Stop: words heard before it must not run after it.
             if (Engine.Generation != generation) return;
             if (text.Length == 0) Engine.EndListening("I did not catch that. Try again.");
-            else Engine.Heard(text, released.Elapsed.TotalMilliseconds, got.TailMs);
+            else
+            {
+                DebugLog.Write($"[WakeWord Accepted] mode=push-to-talk (wake word not required) command=\"{text}\"");
+                Engine.Heard(text, released.Elapsed.TotalMilliseconds, got.TailMs);
+            }
         }
         catch (Exception e)
         {
@@ -353,7 +471,8 @@ internal sealed class Main(Dispatcher ui) : IDisposable
     public void Dispose()
     {
         SpeechSetup.Cancel();
-        Updater?.Dispose();
+        handsFree?.Dispose();
+        try { confirmPopup?.Close(); overlay?.Close(); ask?.Close(); } catch { }
         Screen.RestoreAppAccessibility();
         try { Engine?.Shutdown(); } catch (Exception e) { Log("shutdown", e); }
         hooks?.Dispose();

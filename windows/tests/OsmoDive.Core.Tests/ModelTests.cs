@@ -4,264 +4,220 @@ using System.Text.Json;
 
 namespace OsmoDive.Core.Tests;
 
-// Ported from Tests/DiveCoreTests/ModelTests.swift. The four ChatGPT tests and the cancelled-early-plan Codex test are dropped:
-// CodexSession is not part of the Windows port. liveClaudeSees is dropped: it needs a real Claude login.
 public class ModelTests
 {
-    /// <summary>Answers HTTP requests inside the test. Nothing goes to the network.</summary>
-    private sealed class FakeServer : HttpMessageHandler
+    private sealed class FakeGeminiHandler : HttpMessageHandler
     {
-        public readonly List<HttpRequestMessage> Seen = new();
+        public readonly List<HttpRequestMessage> Requests = new();
         public readonly List<string> Bodies = new();
-        private readonly int status;
-        private readonly string body;
-        private readonly Dictionary<string, string> headers;
+        private readonly Queue<(HttpStatusCode Status, string Body, TimeSpan? RetryAfter)> queue = new();
 
-        public FakeServer(int status, string body, Dictionary<string, string>? headers = null)
-        {
-            this.status = status; this.body = body; this.headers = headers ?? new();
-        }
+        public void Enqueue(HttpStatusCode status, string body, TimeSpan? retryAfter = null) =>
+            queue.Enqueue((status, body, retryAfter));
 
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
         {
-            Seen.Add(request);
+            Requests.Add(request);
             Bodies.Add(request.Content is null ? "" : await request.Content.ReadAsStringAsync(cancellationToken));
-            var r = new HttpResponseMessage((HttpStatusCode)status) { Content = new StringContent(body, Encoding.UTF8, "text/event-stream") };
-            foreach (var (k, v) in headers) r.Headers.TryAddWithoutValidation(k, v);
-            return r;
+            var (status, body, retryAfter) = queue.Count > 0 ? queue.Dequeue() : (HttpStatusCode.OK, OkResponse("done"), null);
+            var res = new HttpResponseMessage(status)
+            {
+                Content = new StringContent(body, Encoding.UTF8, "application/json"),
+            };
+            if (retryAfter is { } ra) res.Headers.RetryAfter = new System.Net.Http.Headers.RetryConditionHeaderValue(ra);
+            return res;
         }
     }
 
-    private static ServerSession Session(FakeServer fake, string? key = null) =>
-        new(new Uri("https://good.test/v1"), "m", key, false, handler: fake);
-
-    private static string Chunk(string text, string? finish = null)
+    private static string OkResponse(string text) => JsonSerializer.Serialize(new
     {
-        var row = new Dictionary<string, object?> { ["choices"] = new[] { new Dictionary<string, object?> { ["delta"] = new { content = text }, ["finish_reason"] = finish } } };
-        return "data: " + JsonSerializer.Serialize(row) + "\n\n";
-    }
+        candidates = new[]
+        {
+            new
+            {
+                content = new
+                {
+                    parts = new[] { new { text } },
+                },
+            },
+        },
+    });
 
-    private static async Task<(List<string> Lines, string? Error)> Collect(IBrain brain, string turn = "hi", Glimpse? picture = null)
+    private static async Task<(List<string> Lines, string? Error, bool IsQuota)> Collect(IBrain brain, string turn = "hi", Glimpse? picture = null)
     {
         var lines = new List<string>();
-        try { await foreach (var l in brain.Lines(turn, picture)) lines.Add(l); return (lines, null); }
-        catch (Exception e) { return (lines, e.Message); }
+        try { await foreach (var l in brain.Lines(turn, picture)) lines.Add(l); return (lines, null, false); }
+        catch (BrainError e) { return (lines, e.Message, e.IsQuota); }
     }
 
     [Fact]
-    public async Task ServerRepliesBecomeSteps()
+    public async Task GeminiSendsKeyHeaderSystemInstructionAndParsesSteps()
     {
-        var fake = new FakeServer(200, Chunk("cli") + Chunk("ck 8\nlo") + Chunk("ok", "stop") + "data: [DONE]\n\n");
-        var r = await Collect(Session(fake, "k1"));
-        Assert.Equal(new[] { "click 8", "look" }, r.Lines);
+        var fake = new FakeGeminiHandler();
+        fake.Enqueue(HttpStatusCode.OK, OkResponse("click 8\nlook\ndone"));
+        using var session = new GeminiSession("test-key-123456", "gemini-3.5-flash-lite", "gemini-3.8-flash", handler: fake);
+        var r = await Collect(session, "open settings");
         Assert.Null(r.Error);
-        Assert.Equal("/v1/chat/completions", fake.Seen[0].RequestUri!.AbsolutePath);
-        Assert.Equal("Bearer k1", fake.Seen[0].Headers.Authorization?.ToString());
+        Assert.Equal(new[] { "click 8", "look", "done" }, r.Lines);
+        Assert.Contains("gemini-3.5-flash-lite:generateContent", fake.Requests[0].RequestUri!.AbsoluteUri);
+        Assert.Equal("test-key-123456", fake.Requests[0].Headers.GetValues("x-goog-api-key").Single());
+        Assert.Contains("system_instruction", fake.Bodies[0]);
+        Assert.DoesNotContain("inline_data", fake.Bodies[0]);
     }
 
     [Fact]
-    public async Task BrokenServerRepliesNeverRunHalfALine()
+    public async Task GeminiAttachesInlineDataAndUsesFallbackModelForPictures()
     {
-        var r = await Collect(Session(new FakeServer(200, Chunk("click 8\nclick 1"))));
-        Assert.Equal(new[] { "click 8" }, r.Lines); Assert.NotNull(r.Error);
-        r = await Collect(Session(new FakeServer(200, Chunk("click 8\nclick 1", "length"))));
-        Assert.Equal(new[] { "click 8" }, r.Lines); Assert.NotNull(r.Error);
+        var fake = new FakeGeminiHandler();
+        fake.Enqueue(HttpStatusCode.OK, OkResponse("done"));
+        using var session = new GeminiSession("test-key-123456", "gemini-3.5-flash-lite", "gemini-3.8-flash", handler: fake);
+        var pic = new Glimpse(new byte[] { 1, 2, 3 }, 10, 10, RectD.Zero, false, "image/jpeg");
+        var r = await Collect(session, "what is on screen", pic);
+        Assert.Null(r.Error);
+        Assert.Contains("gemini-3.8-flash:generateContent", fake.Requests[0].RequestUri!.AbsoluteUri);
+        Assert.Contains("inline_data", fake.Bodies[0]);
+        Assert.Contains("image/jpeg", fake.Bodies[0]);
+        Assert.Contains("AQID", fake.Bodies[0]);
     }
 
     [Fact]
-    public async Task ServerErrorsDoNotShowTheServersWords()
+    public async Task GeminiRetries429AndFallsBackToSecondaryModel()
     {
-        var r = await Collect(Session(new FakeServer(401, "bad key k2"), "k2"));
-        Assert.Empty(r.Lines); Assert.Contains("key", r.Error); Assert.DoesNotContain("k2", r.Error);
+        var fake = new FakeGeminiHandler();
+        fake.Enqueue(HttpStatusCode.TooManyRequests, "{\"error\":{\"status\":\"RESOURCE_EXHAUSTED\"}}");
+        fake.Enqueue(HttpStatusCode.TooManyRequests, "{\"error\":{\"status\":\"RESOURCE_EXHAUSTED\"}}");
+        fake.Enqueue(HttpStatusCode.TooManyRequests, "{\"error\":{\"status\":\"RESOURCE_EXHAUSTED\"}}");
+        fake.Enqueue(HttpStatusCode.OK, OkResponse("done"));
+        var delays = 0;
+        using var session = new GeminiSession(
+            "test-key-123456", "gemini-3.5-flash-lite", "gemini-3.8-flash", handler: fake,
+            delay: (_, _) => { delays++; return Task.CompletedTask; });
+        var r = await Collect(session, "hello");
+        Assert.Null(r.Error);
+        Assert.Equal(new[] { "done" }, r.Lines);
+        Assert.Equal(2, delays);
+        Assert.Equal(4, fake.Requests.Count);
+        Assert.Contains("gemini-3.8-flash:generateContent", fake.Requests[3].RequestUri!.AbsoluteUri);
     }
 
     [Fact]
-    public async Task RedirectsAreNotFollowed()
+    public async Task GeminiReportsQuotaWhenBothModelsExhausted()
     {
-        var fake = new FakeServer(307, "", new() { ["Location"] = "https://other.test/v1/chat/completions" });
-        var r = await Collect(Session(fake, "k3"));
-        Assert.Empty(r.Lines); Assert.NotNull(r.Error);
-        Assert.DoesNotContain(fake.Seen, s => s.RequestUri!.Host == "other.test");
-        // The real handler must not follow redirects either.
-        var h = new SocketsHttpHandler { AllowAutoRedirect = false };
-        Assert.False(h.AllowAutoRedirect);
-    }
-
-    [Fact]
-    public void ThinkingIsLeftOut()
-    {
-        var r = new Reply();
-        Assert.Equal(new[] { "click 8" }, r.Add("<think>I could click 4\nclick 5\n</think>\nclick 8\n"));
-        Assert.Empty(r.Add("<think>x</think>look")); Assert.Equal(new[] { "look" }, r.End());
-        Assert.Equal(new[] { "look" }, r.Add("I think</think>\nlook\n"));
-    }
-
-    [Fact]
-    public void ServerAddressesAreChecked()
-    {
-        Assert.Equal(11434, new ModelChoice(ModelKind.Local, "http://localhost:11434/v1").Server().Port);
-        Assert.Equal("api.openai.com", new ModelChoice(ModelKind.Api, "https://api.openai.com/v1").Server().Host);
-        foreach (var bad in new[] { "http://api.example.com/v1", "ftp://x.com", "https://me:pw@x.com/v1", "https://x.com/v1?key=1", "", "x.com" })
-            Assert.Throws<BrainError>(() => new ModelChoice(ModelKind.Api, bad).Server());
-        Assert.Throws<BrainError>(() => new ModelChoice(ModelKind.Local, "https://example.com/v1").Server());
-        Assert.NotEqual(new ModelChoice(ModelKind.Api, "https://a.com/v1").KeyName, new ModelChoice(ModelKind.Api, "https://b.com/v1").KeyName);
-        var ex = Assert.Throws<BrainError>(() => new ModelChoice(ModelKind.Local, "https://example.com/v1").Server());
-        Assert.Contains("this PC", ex.Message);
-    }
-
-    [Fact]
-    public async Task PicturesGoToTheServerOnlyWhenTaken()
-    {
-        var fake = new FakeServer(200, Chunk("done", "stop") + "data: [DONE]\n\n");
-        await Collect(Session(fake), "hi", new Glimpse(new byte[] { 1, 2, 3 }, 10, 10, RectD.Zero, false));
-        Assert.Contains("data:image/jpeg;base64,AQID", fake.Bodies[0]);
-        var plain = new FakeServer(200, Chunk("done", "stop") + "data: [DONE]\n\n");
-        await Collect(Session(plain));
-        Assert.DoesNotContain("image_url", plain.Bodies[0]);
-    }
-
-    [Fact]
-    public void ModelChoiceRoundTripsAsJson()
-    {
-        var json = JsonSerializer.Serialize(new ModelChoice(ModelKind.Api, "https://a.com/v1", "m", "big"));
-        Assert.Contains("\"kind\":\"api\"", json);
-        var back = JsonSerializer.Deserialize<ModelChoice>(json)!;
-        Assert.Equal(new ModelChoice(ModelKind.Api, "https://a.com/v1", "m", "big"), back);
-        Assert.Equal(3, new ModelChoice(ModelKind.Claude).EarlyPlans);
-    }
-
-    // ---- Windows-only additions ---------------------------------------------------------------------------------
-
-    [Fact]
-    public void ClaudeIsFoundAsExeNeverCmd()
-    {
-        var home = Path.Combine("C", "Users", "ann");
-        var path = "C:\\Tools; \"C:\\Program Files\\nodejs\" ;;C:\\bin";
-        var list = ClaudeSession.Candidates(home, path, ';');
-        Assert.Equal(Path.Combine(home, ".local", "bin", "claude.exe"), list[0]);
-        Assert.Equal(new[] { Path.Combine("C:\\Tools", "claude.exe"), Path.Combine("C:\\Program Files\\nodejs", "claude.exe"), Path.Combine("C:\\bin", "claude.exe") }, list.Skip(1));
-        Assert.DoesNotContain(list, p => p.EndsWith(".cmd", StringComparison.OrdinalIgnoreCase));
-
-        // The home install wins over PATH.
-        Assert.Equal(list[0], ClaudeSession.Locate(home, path, p => true, ';'));
-        // Later PATH entries are searched in order.
-        Assert.Equal(list[3], ClaudeSession.Locate(home, path, p => p == list[3], ';'));
-        Assert.Null(ClaudeSession.Locate(home, path, p => false, ';'));
-        Assert.Null(ClaudeSession.Locate("", null, p => true, ';'));
-        // Only a .cmd wrapper: refuse, and say what to install.
-        var err = Assert.Throws<BrainError>(() => ClaudeSession.Locate(home, path, p => p.EndsWith("claude.cmd"), ';'));
-        Assert.Contains("native Claude Code", err.Message);
-    }
-
-    private static string Fake(string body)
-    {
-        var dir = Path.Combine(Path.GetTempPath(), "dive-fake-" + Guid.NewGuid().ToString("N"));
-        Directory.CreateDirectory(dir);
-        var file = Path.Combine(dir, "claude");
-        File.WriteAllText(file, "#!/bin/sh\n" + body);
-        if (!OperatingSystem.IsWindows()) File.SetUnixFileMode(file, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
-        return file;
-    }
-
-    [Fact]
-    public async Task ClaudeSessionStreamsLinesFromTheProcess()
-    {
-        if (OperatingSystem.IsWindows()) return;
-        // Reads one JSON line per turn, answers with partial text deltas, then a result.
-        var exe = Fake("""
-            while IFS= read -r line; do
-              printf '%s\n' '{"type":"stream_event","event":{"type":"message_start"}}'
-              printf '%s\n' '{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"click 8\nlo"}}}'
-              printf '%s\n' '{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"ok"}}}'
-              printf '%s\n' '{"type":"result","is_error":false,"result":"x"}'
-            done
-            """);
-        using var s = new ClaudeSession("m", true, Path.GetDirectoryName(exe)!, new[] { "Notepad" }, exe);
-        var first = await Collect(s);
-        Assert.Equal(new[] { "click 8", "look" }, first.Lines); Assert.Null(first.Error);
-        var second = await Collect(s, "again");
-        Assert.Equal(new[] { "click 8", "look" }, second.Lines);
-    }
-
-    [Fact]
-    public async Task ClaudeSessionReportsErrorsAndStrippedEnvironment()
-    {
-        if (OperatingSystem.IsWindows()) return;
-        var dir = Path.Combine(Path.GetTempPath(), "dive-env-" + Guid.NewGuid().ToString("N"));
-        Directory.CreateDirectory(dir);
-        var seen = Path.Combine(dir, "seen");
-        Environment.SetEnvironmentVariable("ANTHROPIC_API_KEY", "leak");
-        var exe = Fake($$"""
-            env > "{{seen}}"
-            echo "$@" >> "{{seen}}"
-            while IFS= read -r line; do
-              printf '%s\n' '{"type":"result","is_error":true,"result":"limit reached"}'
-            done
-            """);
+        var fake = new FakeGeminiHandler();
+        for (int i = 0; i < 6; i++)
+            fake.Enqueue(HttpStatusCode.TooManyRequests, "{\"error\":{\"status\":\"RESOURCE_EXHAUSTED\"}}");
+        string? alerted = null;
+        GeminiSession.QuotaAlert = msg => alerted = msg;
         try
         {
-            using var s = new ClaudeSession("m", true, dir, null, exe);
-            var r = await Collect(s);
-            Assert.Empty(r.Lines); Assert.Equal("Claude: limit reached", r.Error);
-            var text = File.ReadAllText(seen);
-            Assert.DoesNotContain("ANTHROPIC_API_KEY", text);
-            Assert.Contains("MAX_THINKING_TOKENS=0", text);
-            Assert.Contains("--system-prompt-file ", text);
-            var prompt = Directory.GetFiles(Path.Combine(dir, "prompts"), "system-*.txt").Single();
-            var bytes = File.ReadAllBytes(prompt);
-            Assert.False(bytes.Length >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF);
-            Assert.StartsWith("You control a Windows PC", File.ReadAllText(prompt));
-            Assert.Contains(prompt, text);
+            using var session = new GeminiSession(
+                "test-key-123456", "gemini-3.5-flash-lite", "gemini-3.8-flash", handler: fake,
+                delay: (_, _) => Task.CompletedTask);
+            var r = await Collect(session, "hello");
+            Assert.True(r.IsQuota);
+            Assert.NotNull(alerted);
         }
-        finally { Environment.SetEnvironmentVariable("ANTHROPIC_API_KEY", null); }
+        finally { GeminiSession.QuotaAlert = null; }
     }
 
     [Fact]
-    public async Task ClaudeSessionSaysWhyTheProcessEnded()
+    public void StellaConfigParsesAndWritesEnvFiles()
     {
-        if (OperatingSystem.IsWindows()) return;
-        var exe = Fake("""
-            echo "Claude Code on Windows requires git-bash" >&2
-            exit 3
-            """);
-        using var s = new ClaudeSession("m", true, Path.GetDirectoryName(exe)!, null, exe);
-        var r = await Collect(s);
-        Assert.Empty(r.Lines);
-        Assert.Equal("Claude stopped (exit code 3): Claude Code on Windows requires git-bash", r.Error);
+        var dir = Directory.CreateTempSubdirectory("stella-env-").FullName;
+        try
+        {
+            var envFile = Path.Combine(dir, ".env");
+            File.WriteAllText(envFile, "# comment\nGEMINI_API_KEY=\"abc1234567890\"\nSTELLA_WAKE_WORD=hey stella\n");
+            var cfg = StellaConfig.Load(dir, _ => null);
+            Assert.Equal("abc1234567890", cfg.ApiKey);
+            Assert.Equal(StellaConfig.DefaultModel, cfg.Model);
+            Assert.Equal(StellaConfig.DefaultFallbackModel, cfg.FallbackModel);
+            Assert.Equal("hey stella", cfg.WakeWord);
+            Assert.True(cfg.HasApiKey);
+
+            StellaConfig.WriteValue(envFile, StellaConfig.KeyVar, "newkey987654321");
+            var updated = StellaConfig.Load(dir, _ => null);
+            Assert.Equal("newkey987654321", updated.ApiKey);
+            Assert.Equal("hey stella", updated.WakeWord);
+        }
+        finally { Directory.Delete(dir, true); }
     }
 
     [Fact]
-    public async Task ACancelledTurnDoesNotHoldUpTheNextOne()
+    public void OpenTalkStripsConfigurableWakeWord()
     {
-        if (OperatingSystem.IsWindows()) return;
-        // A turn that says "slow" never gets an answer; every other turn is answered at once.
-        var exe = Fake("""
-            while IFS= read -r line; do
-              case "$line" in
-                *slow*) ;;
-                *) printf '%s\n' '{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"done\n"}}}'
-                   printf '%s\n' '{"type":"result","is_error":false,"result":"x"}' ;;
-              esac
-            done
-            """);
-        using var s = new ClaudeSession("m", true, Path.GetDirectoryName(exe)!, null, exe);
-        using var cts = new CancellationTokenSource();
-        var slow = Task.Run(async () => { await foreach (var _ in s.Lines("slow", null, cts.Token)) { } });
-        await Task.Delay(300);
-        cts.Cancel();
-        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => slow);
-        var clock = System.Diagnostics.Stopwatch.StartNew();
-        var next = await Collect(s, "quick");
-        Assert.Null(next.Error);
-        Assert.Equal(new[] { "done" }, next.Lines);
-        Assert.True(clock.ElapsedMilliseconds < 5000);
+        Assert.Equal("open notepad", OpenTalk.StripWakeWord("Stella, open notepad", "stella"));
+        Assert.Equal("open notepad", OpenTalk.StripWakeWord("Hey Stella! please open notepad", "stella"));
+        Assert.Equal("snap left", OpenTalk.StripWakeWord("Hey Stella, snap left", "hey stella"));
+        Assert.Equal("open calculator", OpenTalk.StripWakeWord("...stela, open calculator", "stella"));
+        Assert.Equal("open notepad", OpenTalk.StripWakeWord("Stellar! open notepad", "stella"));
+        Assert.Equal("open notepad", OpenTalk.StripWakeWord("Still a, open notepad", "stella"));
+        Assert.Equal("open notepad", OpenTalk.StripWakeWord("Is Stella open notepad", "stella"));
+        Assert.True(OpenTalk.Calls("Still a."));
+        Assert.True(OpenTalk.Calls("Is Stella?"));
+        Assert.Null(OpenTalk.StripWakeWord("Stella, snap left", "hey stella"));
+        Assert.Null(OpenTalk.StripWakeWord("open notepad", "stella"));
+        Assert.Null(OpenTalk.StripWakeWord("stella", "stella"));
     }
 
     [Fact]
-    public async Task ClaudeSessionWithoutAProgramSaysSo()
+    public void ModelChoiceAlwaysUsesGemini()
     {
-        using var s = new ClaudeSession("m", true, Path.GetTempPath(), null, Path.Combine(Path.GetTempPath(), "no-such-claude-" + Guid.NewGuid().ToString("N")));
-        var r = await Collect(s);
-        Assert.Empty(r.Lines); Assert.NotNull(r.Error);
+        var json = JsonSerializer.Serialize(new ModelChoice(ModelKind.Gemini));
+        Assert.Contains("\"kind\":\"gemini\"", json);
+        Assert.Equal(ModelKind.Gemini, JsonSerializer.Deserialize<ModelChoice>(json)!.Kind);
+    }
+
+    [Fact]
+    public void VadDetectorDetectsOnsetSilenceAndMaxClip()
+    {
+        var vad = new VadDetector(threshold: 0.03, onsetMs: 300, silenceCutoffMs: 1200, maxClipMs: 12000, preRollMs: 300, calibrationMs: 0);
+        const int rate = 16000;
+        var quiet = new float[1600]; // 100 ms silence
+        var loud = Enumerable.Repeat(0.08f, 1600).ToArray(); // 100 ms speech
+
+        Assert.Null(vad.Feed(quiet, rate));
+        Assert.False(vad.Speaking);
+
+        // 300 ms above threshold triggers speech onset.
+        Assert.Null(vad.Feed(loud, rate));
+        Assert.Null(vad.Feed(loud, rate));
+        Assert.Null(vad.Feed(loud, rate));
+        Assert.True(vad.Speaking);
+
+        // 1.2 s of silence ends the utterance.
+        (float[] Samples, int SampleRate)? done = null;
+        for (int i = 0; i < 12; i++) done = vad.Feed(quiet, rate);
+        Assert.NotNull(done);
+        Assert.False(vad.Speaking);
+        Assert.True(done.Value.Samples.Length >= loud.Length * 3 + quiet.Length * 12);
+    }
+
+    [Fact]
+    public void RouterMatchesWin32WindowActions()
+    {
+        var router = new Router();
+        Assert.Equal(new Local.WindowOp(WindowAction.SnapLeft), router.Match("snap left", 0));
+        Assert.Equal(new Local.WindowOp(WindowAction.SnapRight, "chrome"), router.Match("snap chrome to the right", 0));
+        Assert.Equal(new Local.WindowOp(WindowAction.Maximize), router.Match("maximize", 0));
+        Assert.Equal(new Local.WindowOp(WindowAction.Minimize, "notepad"), router.Match("minimize notepad", 0));
+        Assert.Equal(new Local.WindowOp(WindowAction.Restore), router.Match("restore window", 0));
+        Assert.Equal(new Local.WindowOp(WindowAction.Center), router.Match("center", 0));
+    }
+
+    [Fact]
+    public async Task OllamaSessionStripsThinkBlocksAndParsesSteps()
+    {
+        var fake = new FakeGeminiHandler();
+        fake.Enqueue(HttpStatusCode.OK, JsonSerializer.Serialize(new
+        {
+            message = new { content = "<think>planning...</think>\nopen notepad\ndone" },
+        }));
+        using var session = new OllamaSession("http://localhost:11434", "qwen3:4b", handler: fake);
+        var r = await Collect(session, "open notepad");
+        Assert.Null(r.Error);
+        Assert.Equal(new[] { "open notepad", "done" }, r.Lines);
+        Assert.Equal("http://localhost:11434/api/chat", fake.Requests[0].RequestUri!.AbsoluteUri);
+        Assert.Contains("\"think\":false", fake.Bodies[0]);
     }
 }

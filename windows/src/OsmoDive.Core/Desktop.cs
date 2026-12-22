@@ -12,7 +12,7 @@ public static class Desktop
     private static readonly HashSet<string> ShellClasses = new(StringComparer.Ordinal)
     {
         "Shell_TrayWnd", "Shell_SecondaryTrayWnd", "NotifyIconOverflowWindow", "TopLevelWindowForOverflowXamlIsland",
-        "XamlExplorerHostIslandWindow", "MultitaskingViewFrame", "ForegroundStaging",
+        "XamlExplorerHostIslandWindow", "MultitaskingViewFrame", "ForegroundStaging", "Progman", "WorkerW",
     };
 
     /// <summary>Processes whose CoreWindow is a shell surface (Start, search, the action centre and flyouts).</summary>

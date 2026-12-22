@@ -42,7 +42,7 @@ internal sealed class Apps
             var apps = new Apps();
             try { apps.Load(); } catch (Exception e) { Native.Log("apps", e); }
             done.SetResult(apps);
-        }) { IsBackground = true, Name = "OsmoDive apps" };
+        }) { IsBackground = true, Name = "Stella apps" };
         thread.SetApartmentState(ApartmentState.STA);
         thread.Start();
         return done.Task;

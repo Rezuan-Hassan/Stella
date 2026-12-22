@@ -39,7 +39,7 @@ internal sealed class Screen : IDisposable
 {
     // Mac: 300 ms, 3000 nodes, 260 controls. UI Automation costs one cross-process call per node with children,
     // so the time budget is longer here.
-    public const int ScanBudgetMs = 800, MostNodes = 3000, MostItems = 260;
+    public const int ScanBudgetMs = 600, MostNodes = 3000, MostItems = 260;
 
     /// <summary>
     /// UI Automation limits. A hung app must not hang OsmoDive: one call waits at most this long, and a read stops after

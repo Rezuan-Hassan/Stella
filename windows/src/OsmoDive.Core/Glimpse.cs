@@ -19,10 +19,13 @@ public sealed class Glimpse
     public RectD Area { get; }
     /// <summary>The whole screen, so a place in it can belong to any app.</summary>
     public bool Whole { get; }
+    /// <summary>Image MIME type for multimodal API requests (e.g. "image/jpeg" or "image/png").</summary>
+    public string MimeType { get; }
 
-    public Glimpse(byte[] jpeg, int width, int height, RectD area, bool whole)
+    public Glimpse(byte[] jpeg, int width, int height, RectD area, bool whole, string mimeType = "image/jpeg")
     {
         Jpeg = jpeg; Width = width; Height = height; Area = area; Whole = whole;
+        MimeType = string.IsNullOrWhiteSpace(mimeType) ? "image/jpeg" : mimeType;
     }
 
     /// <summary>Small windows get more pixels so their text stays readable, and nothing gets longer than the limit.</summary>
@@ -41,7 +44,7 @@ public sealed class Glimpse
     }
 
     public string Base64 => Convert.ToBase64String(Jpeg);
-    public string Link => "data:image/jpeg;base64," + Base64;
+    public string Link => $"data:{MimeType};base64,{Base64}";
 }
 
 /// <summary>Open windows with their places, front to back. This needs no picture and no extra permission.</summary>
